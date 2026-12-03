@@ -310,4 +310,30 @@ static void ui_info(int tab,const char *subtitle,const char *const *title,const 
     }
     ui_foot(help);
 }
+static void ui_explorer(const char *folder,char names[][240],char details[][80],const int *folders,int count,int sel){
+    if(!ui_begin(4,"Explorador",folder))return;
+    if(!count){
+        frame(266,136,979,142,panel,line);
+        text(286,156,26,927,"Carpeta vacía o no disponible",fg);
+        text(288,220,17,935,"Las descargas guardadas aparecerán aquí.",muted);
+    }else{
+        int start=sel/7*7;
+        for(int i=start;i<count&&i<start+7;i++){
+            int y=136+(i-start)*70;
+            frame(266,y,650,62,sel==i?hi:panel,sel==i?accent:line);
+            text(283,y+4,19,618,names[i],fg);
+            text(284,y+33,14,609,details[i],muted);
+        }
+        frame(932,136,313,476,panel,line);
+        const char *name=names[sel];
+        uint32_t cc=folders[sel]?category_color[CAT_OTHER]:category_color[kind(name)];
+        if(folders[sel]||!cover(name,946,150,285,326)){
+            fill(946,150,285,326,cc,0x161b30);
+            text(963,405,28,252,folders[sel]?"Carpeta":extension(name),fg);
+        }
+        text(947,496,20,281,name,fg);
+        text(947,552,15,281,folders[sel]?"A  Abrir carpeta":"A  Ver archivo u opciones",muted);
+    }
+    ui_foot("L / R  Sección     Cruceta  Mover     A  Abrir     B  Subir");
+}
 #endif

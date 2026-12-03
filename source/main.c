@@ -398,7 +398,6 @@ static int direct(void){
 }
 #define SD_ROOT "sdmc:/switchrom"
 static char folder[440]=SD_ROOT, sd_names[128][240], sd_details[128][80];
-static const char *sd_titles[128],*sd_sub[128];
 static int isdir[128],sd_count,sd_selected;
 static void list_sd(void){
     sd_count=sd_selected=0;
@@ -416,7 +415,6 @@ static void list_sd(void){
         isdir[j]=S_ISDIR(st.st_mode);
         if(isdir[j]) snprintf(sd_details[j],sizeof sd_details[j],"Carpeta");
         else snprintf(sd_details[j],sizeof sd_details[j],"Archivo · %.2f MiB",(double)st.st_size/1048576);
-        sd_titles[j]=sd_names[j];sd_sub[j]=sd_details[j];
     }
     closedir(d);
 }
@@ -496,14 +494,7 @@ int main(void) {
                 ui_catalog(names,visible,shown,selected,cat,query);break;
             case 2:servers(server_sel);break;
             case 3:ui_transfer(last_name,*last_status?last_status:"Tu próxima descarga aparecerá aquí.",last_now,last_total,last_rate,0);break;
-            case 4:
-                if(sd_count)ui_info(4,folder,sd_titles,sd_sub,sd_count,sd_selected,"L / R  Sección     A  Abrir     B  Subir");
-                else{
-                    const char *heads[]={"Carpeta vacía o no disponible"};
-                    const char *desc[]={"Los archivos descargados aparecerán aquí."};
-                    ui_info(4,folder,heads,desc,1,-1,"L / R  Sección     B  Subir");
-                }
-                break;
+            case 4:ui_explorer(folder,sd_names,sd_details,isdir,sd_count,sd_selected);break;
             case 5:settings();break;
             }
             dirty=0;
