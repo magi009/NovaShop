@@ -22,17 +22,23 @@ jobs:
           persist-credentials: false
       - name: Verify bundled libcurl
         run: dkp-pacman -Q switch-curl
-      - name: Install ounce-devkit
+      - name: Install pinned libounce
         if: matrix.platform == 'S2'
         run: |
-          git init /tmp/ounce-devkit
-          git -C /tmp/ounce-devkit fetch --depth 1 https://github.com/ouncebrew/ounce-devkit.git 707bcc9f2ce4042bd34eff03b6d3f7eb2670aa2b
-          git -C /tmp/ounce-devkit checkout --detach FETCH_HEAD
-          for delay in 2 5 10; do
-            if sh /tmp/ounce-devkit/install.sh; then exit 0; fi
-            sleep "$delay"
+          set -eu
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          root=https://pkg.ouncebrew.org
+          package=libounce-20261127-1-any.pkg.tar.zst
+          for f in ounce.gpg "$package" "$package.sig"; do
+            curl --fail --silent --show-error --location --retry 3 --max-time 60 "$root/$f" -o "$f"
           done
-          exit 1
+          printf '%s  %s\n' 5801b39badad7aa0444af3249dc43f84679c4ac61e9da9dcc9abffaad5b35d81 "$package" | sha256sum -c -
+          dkp-pacman-key --add ounce.gpg
+          dkp-pacman-key --lsign-key DFEAE7FA965D1E6C0D41D4D75DB9FDBFA4A4DE29
+          dkp-pacman -U --noconfirm "$package"
+          dkp-pacman -Q libounce
       - name: Build
         run: make PLATFORM=${{ matrix.platform }}
       - uses: actions/upload-artifact@v4
