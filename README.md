@@ -1,4 +1,4 @@
-# NovaShop 0.7
+# NovaShop 0.7.1
 
 Gestor de descargas de archivos personales para Switch. No instala ni convierte archivos.
 
@@ -20,7 +20,7 @@ Las compilaciones se publican como artefactos de GitHub Actions. La compatibilid
 
 ## Fuentes online y carpetas separadas
 
-Crea `sdmc:/switch/NovaShop/servers.tsv` con una URL HTTP/HTTPS de catálogo por línea (máximo ocho fuentes). Usa solo fuentes propias o autorizadas. Los índices online usan el mismo TSV que el catálogo local: `nombre<TAB>URL<TAB>switch1` o `nombre<TAB>URL<TAB>switch2`. La tercera columna es opcional: si falta, NovaShop pregunta la plataforma antes de bajar. En Catálogo, ZR consulta los servidores y X filtra sus resultados por nombre. No es un buscador de sitios externos ni de juegos comerciales en la web abierta.
+En Servidores > Añadir catálogo TSV pega la URL directa de tu índice. También puedes editar `sdmc:/switch/NovaShop/servers.tsv` con una URL por línea (máximo ocho fuentes). Usa solo fuentes propias o autorizadas. Los índices online usan el mismo TSV que el catálogo local: `nombre<TAB>URL<TAB>switch1` o `nombre<TAB>URL<TAB>switch2`. La tercera columna es opcional: si falta, NovaShop pregunta la plataforma antes de bajar. En Catálogo, X busca por nombre y consulta las fuentes guardadas automáticamente. ZR solo actualiza el catálogo. Puedes añadir una cuarta columna opcional con el título visible o alias; la búsqueda ignora diferencias de acentos y mayúsculas. Los tokens pueden coincidir con el título o con la extensión del archivo. No es un buscador de sitios externos ni de juegos comerciales en la web abierta.
 
 Los archivos van a `sdmc:/switchrom/Switch 1/` o `sdmc:/switchrom/Switch 2/`. El explorador empieza en switchrom y muestra ambas carpetas.
 

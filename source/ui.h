@@ -176,7 +176,7 @@ static void ui_home(int sel,const char *status){
     if(!ui_begin(0,"Tu biblioteca","Organiza y descarga desde tus fuentes personales."))return;
     fill(266,137,978,160,0x25294e,0x291a4b);
     for(int i=0;i<9;i++)box(1120+i*12,163+i*8,3,56,0x5f49a2);
-    text(289,150,15,680,"NOVASHOP  /  EDICIÓN 0.7",0xd6bdff);
+    text(289,150,15,680,"NOVASHOP  /  EDICIÓN 0.7.1",0xd6bdff);
     text(287,180,39,886,"Tus archivos en un solo lugar",fg);
     text(290,240,19,870,status&&*status?status:"Abre el catálogo o descarga un enlace directo.",0xd3cce7);
     for(int i=0;i<CAT_COUNT;i++){
@@ -239,7 +239,7 @@ static int cover(const char *name,int x,int y,int w,int h){
     }
     fclose(f);return 1;
 }
-static void ui_catalog(char names[][240],const int *items,int count,int sel,int cat,const char *query){
+static void ui_catalog(char names[][240],const int *items,int count,int sel,int cat,const char *query,const char *status){
     char sub[260];snprintf(sub,sizeof sub,"%s  ·  %d archivos%s%s",cats[cat],count,*query?"  ·  Buscar: ":"",query);
     if(!ui_begin(1,"Catálogo",sub))return;
     int start=sel/8*8;
@@ -262,9 +262,10 @@ static void ui_catalog(char names[][240],const int *items,int count,int sel,int 
     if(!count){
         frame(266,136,979,169,panel,line);
         text(288,157,24,912,"No hay archivos para mostrar",fg);
-        text(288,208,17,916,ui_message[0]?ui_message:"Cambia de categoría o borra la búsqueda.",muted);
+        text(288,208,17,916,*query?"Prueba otro nombre o revisa lo que contiene la fuente.":"Busca un nombre o añade una fuente en Servidores.",muted);
     }
-    ui_foot("L / R  Sección     A  Descargar     X  Buscar     Y  Categoría     ZR  Online     B  Inicio");
+    if(status&&*status)text(267,640,12,975,status,muted);
+    ui_foot("L / R  Sección     A  Descargar     X  Buscar online     Y  Categoría     ZR  Actualizar     B  Inicio");
 }
 static void ui_transfer(const char *name,const char *status,curl_off_t now,curl_off_t total,double rate,int active){
     if(!ui_begin(3,"Descargas",active?"Transferencia activa":"Última transferencia de esta sesión"))return;

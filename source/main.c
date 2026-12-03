@@ -229,25 +229,32 @@ finish:
 }
 
 static char last_status[256];
-static char names[128][240],urls[128][2048],query[160];
-static int total_entries,local_total,shown,visible[128],platform[128],cat,selected;
+enum { ENTRY_MAX=256, LOCAL_MAX=128 };
+static char names[ENTRY_MAX][240],urls[ENTRY_MAX][2048],aliases[ENTRY_MAX][240],query[160];
+static int total_entries,local_total,shown,visible[ENTRY_MAX],platform[ENTRY_MAX],cat,selected;
 static int load_bad;
 static void add_catalog_line(char *linebuf){
-    if(total_entries>=128||*linebuf=='#')return;
+    if(total_entries>=ENTRY_MAX||*linebuf=='#')return;
     char *v=strchr(linebuf,'\t');
     if(!v)return;
     *v++=0;v[strcspn(v,"\r\n")]=0;
     char *target=strchr(v,'\t');
     int plat=0;
+    char *title=NULL;
     if(target){
         *target++=0;
+        title=strchr(target,'\t');
+        if(title)*title++=0;
         if(!strcasecmp(target,"switch1")||!strcasecmp(target,"switch 1"))plat=1;
         else if(!strcasecmp(target,"switch2")||!strcasecmp(target,"switch 2"))plat=2;
     }
     if(strlen(v)>=sizeof urls[0]||!safe_name(linebuf)||!supported_url(v))return;
     for(int i=0;i<total_entries;i++)
         if(platform[i]==plat&&!strcmp(names[i],linebuf)&&!strcmp(urls[i],v))return;
-    strcpy(names[total_entries],linebuf);strcpy(urls[total_entries],v);platform[total_entries++]=plat;
+    strcpy(names[total_entries],linebuf);
+    strcpy(urls[total_entries],v);
+    snprintf(aliases[total_entries],sizeof aliases[0],"%s",title?title:"");
+    platform[total_entries++]=plat;
 }
 static void read_catalog(void){
     total_entries=0;
@@ -255,7 +262,7 @@ static void read_catalog(void){
     load_bad=!f;
     if(f){
         char row[2400];
-        while(total_entries<128&&fgets(row,sizeof row,f)){
+        while(total_entries<LOCAL_MAX&&fgets(row,sizeof row,f)){
             if(!strchr(row,'\n')&&!feof(f)){
                 int c;while((c=fgetc(f))!=EOF&&c!='\n'){}
                 continue;
@@ -268,7 +275,7 @@ static void read_catalog(void){
 }
 enum { INDEX_LIMIT=128*1024,MAX_SOURCES=8 };
 static char online_body[INDEX_LIMIT+1], online_status[256];
-typedef struct {size_t used;int cancel;} IndexRead;
+typedef struct {size_t used;int cancel,html;long code;CURLcode error;} IndexRead;
 static size_t index_write(char *bytes,size_t size,size_t n,void *arg){
     IndexRead *b=arg;
     if(size&&n>(INDEX_LIMIT-b->used)/size)return 0;
@@ -306,18 +313,27 @@ static int read_online(const char *url,IndexRead *b){
     curl_easy_setopt(c,CURLOPT_PROTOCOLS,(long)(CURLPROTO_HTTP|CURLPROTO_HTTPS));
     curl_easy_setopt(c,CURLOPT_REDIR_PROTOCOLS,(long)(https?CURLPROTO_HTTPS:(CURLPROTO_HTTP|CURLPROTO_HTTPS)));
 #endif
-    CURLcode rc=curl_easy_perform(c);
-    long code=0;curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&code);
+    b->error=curl_easy_perform(c);
+    curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&b->code);
+    char *type=NULL;
+    curl_easy_getinfo(c,CURLINFO_CONTENT_TYPE,&type);
+    b->html=html_type(type);
     curl_easy_cleanup(c);
     online_body[b->used]=0;
-    return rc==CURLE_OK&&code==200&&memchr(online_body,0,b->used)==NULL;
+    return b->error==CURLE_OK&&b->code==200&&!b->html&&memchr(online_body,0,b->used)==NULL;
 }
 static void sync_catalogs(void){
     FILE *f=fopen("sdmc:/switch/NovaShop/servers.tsv","r");
-    if(!f){snprintf(online_status,sizeof online_status,"Crea servers.tsv con un enlace de catálogo personal por línea.");return;}
-    char url[2048];int tried=0,ok=0,cancel=0;
+    if(!f){
+        snprintf(online_status,sizeof online_status,"%s",
+                 errno==ENOENT?"Sin fuente online. Ve a Servidores > Añadir catálogo TSV.":"No se pudo abrir servers.tsv en la microSD.");
+        return;
+    }
+    char url[2048];int tried=0,ok=0,cancel=0,pages=0,empty=0;
+    long last_http=0;
+    CURLcode last_error=CURLE_OK;
     total_entries=local_total;
-    while(tried<MAX_SOURCES&&fgets(url,sizeof url,f)&&total_entries<128){
+    while(tried<MAX_SOURCES&&fgets(url,sizeof url,f)&&total_entries<ENTRY_MAX){
         if(!strchr(url,'\n')&&!feof(f)){
             int c;while((c=fgetc(f))!=EOF&&c!='\n'){}
             continue;
@@ -328,22 +344,59 @@ static void sync_catalogs(void){
         ui_transfer("Catálogo online","Consultando tus fuentes · B para cancelar",0,0,0,1);
         IndexRead b;
         if(read_online(url,&b)){
+            int before=total_entries;
             char *p=online_body;
             for(;;){
                 char *end=strchr(p,'\n');
                 if(end)*end=0;
                 add_catalog_line(p);
-                if(!end||total_entries>=128)break;
+                if(!end||total_entries>=ENTRY_MAX)break;
                 p=end+1;
             }
+            if(total_entries==before)++empty;
             ++ok;
+        }else{
+            if(b.html)++pages;
+            if(b.code>=400)last_http=b.code;
+            if(b.error!=CURLE_OK)last_error=b.error;
         }
         if(b.cancel){cancel=1;break;}
     }
     fclose(f);
     if(cancel)snprintf(online_status,sizeof online_status,"Consulta cancelada.");
-    else if(!tried)snprintf(online_status,sizeof online_status,"No hay catálogos HTTP/HTTPS válidos en servers.tsv.");
-    else snprintf(online_status,sizeof online_status,"%d archivos online · %d de %d servidores consultados",total_entries-local_total,ok,tried);
+    else if(!tried)snprintf(online_status,sizeof online_status,"No hay enlaces válidos. Añade una URL HTTP/HTTPS al catálogo TSV.");
+    else if(!ok&&last_http)snprintf(online_status,sizeof online_status,"No se pudo abrir el catálogo: HTTP %ld. Revisa el enlace o el acceso.",last_http);
+    else if(!ok&&pages)snprintf(online_status,sizeof online_status,"La fuente devolvió una página web, no un archivo TSV.");
+    else if(!ok&&last_error==CURLE_WRITE_ERROR)snprintf(online_status,sizeof online_status,"El catálogo superó el límite de 128 KiB o no se pudo leer.");
+    else if(!ok)snprintf(online_status,sizeof online_status,"No se pudo consultar la fuente: %s.",curl_easy_strerror(last_error));
+    else if(empty==ok&&total_entries==local_total)snprintf(online_status,sizeof online_status,"El catálogo no añadió entradas válidas o todas eran duplicadas.");
+    else snprintf(online_status,sizeof online_status,"%d archivos online · %d de %d fuentes consultadas",total_entries-local_total,ok,tried);
+}
+static int add_source(const char *url){
+    static const char *const path="sdmc:/switch/NovaShop/servers.tsv";
+    if(!supported_url(url)||strpbrk(url,"\r\n\t ")){
+        snprintf(online_status,sizeof online_status,"Pega una URL directa a un catálogo TSV, sin espacios.");return 0;
+    }
+    (void)mkdir("sdmc:/switch",0777);
+    (void)mkdir("sdmc:/switch/NovaShop",0777);
+    FILE *f=fopen(path,"a+");
+    if(!f){snprintf(online_status,sizeof online_status,"No se pudo guardar la fuente en la microSD.");return 0;}
+    char row[2048];unsigned count=0;
+    rewind(f);
+    while(fgets(row,sizeof row,f)){
+        row[strcspn(row,"\r\n")]=0;
+        if(!supported_url(row))continue;
+        if(!strcmp(row,url)){fclose(f);return 1;}
+        ++count;
+    }
+    if(ferror(f)){fclose(f);snprintf(online_status,sizeof online_status,"No se pudo leer la lista de fuentes.");return 0;}
+    if(count>=MAX_SOURCES){
+        fclose(f);snprintf(online_status,sizeof online_status,"Ya hay ocho fuentes guardadas. Edita servers.tsv para quitar una.");return 0;
+    }
+    int failed=fprintf(f,"\n%s\n",url)<0;
+    if(fclose(f)!=0)failed=1;
+    if(failed){snprintf(online_status,sizeof online_status,"No se pudo guardar la fuente.");return 0;}
+    return 1;
 }
 static int contains(const char *s,const char *needle){
     size_t n=strlen(needle);
@@ -352,10 +405,49 @@ static int contains(const char *s,const char *needle){
     return 0;
 }
 #include "archives.h"
+static unsigned fold_char(unsigned c){
+    if(c>='A'&&c<='Z')return c+32;
+    if((c>=0xc0&&c<=0xc5)||(c>=0xe0&&c<=0xe5))return 'a';
+    if((c>=0xc8&&c<=0xcb)||(c>=0xe8&&c<=0xeb))return 'e';
+    if((c>=0xcc&&c<=0xcf)||(c>=0xec&&c<=0xef))return 'i';
+    if((c>=0xd2&&c<=0xd6)||(c>=0xf2&&c<=0xf6))return 'o';
+    if((c>=0xd9&&c<=0xdc)||(c>=0xf9&&c<=0xfc))return 'u';
+    if(c==0xd1||c==0xf1)return 'n';
+    if(c==0xc7||c==0xe7)return 'c';
+    return c;
+}
+static void search_key(const char *source,char *out,size_t cap){
+    const unsigned char *p=(const unsigned char*)source;
+    size_t used=0;int space=0;
+    while(*p&&used+1<cap){
+        const unsigned char *start=p;
+        unsigned c=fold_char(next_char(&p));
+        if(c>=0x300&&c<=0x36f)continue;
+        if((c>='a'&&c<='z')||(c>='0'&&c<='9')||(c>=0x80&&c!=0xbf&&c!=0xa1)){
+            if(space&&used){if(used+2>=cap)break;out[used++]=' ';}
+            space=0;
+            if(c<0x80)out[used++]=(char)c;
+            else{size_t n=p-start;if(n>=cap-used)break;memcpy(out+used,start,n);used+=n;}
+        }else space=1;
+    }
+    out[used]=0;
+}
+static int query_matches(const char *name,const char *alias,const char *key){
+    if(!*key)return 1;
+    char filename[255],title[255],tokens[160];
+    search_key(name,filename,sizeof filename);
+    search_key(alias,title,sizeof title);
+    snprintf(tokens,sizeof tokens,"%s",key);
+    char *state=NULL;
+    for(char *part=strtok_r(tokens," ",&state);part;part=strtok_r(NULL," ",&state))
+        if(!strstr(filename,part)&&!strstr(title,part))return 0;
+    return 1;
+}
 static void filter(void){
     shown=0;selected=0;
+    char key[sizeof query];search_key(query,key,sizeof key);
     for(int i=0;i<total_entries;i++)
-        if((cat==CAT_ALL||cat==kind(names[i]))&&contains(names[i],query))visible[shown++]=i;
+        if((cat==CAT_ALL||cat==kind(names[i]))&&query_matches(names[i],aliases[i],key))visible[shown++]=i;
 }
 static void remember_result(void){
     snprintf(last_status,sizeof last_status,"%s",ui_message);
@@ -438,13 +530,13 @@ static void settings(void){
     }else snprintf(storage,sizeof storage,"No se pudo consultar la microSD.");
     snprintf(display,sizeof display,"%d × %d · Horizontal 16:9",FW,FH);
     const char *heads[]={"Pantalla","Espacio en microSD","Carpeta de descarga","Seguridad de descarga","Acerca de"};
-    const char *detail[]={display,storage,"sdmc:/switchrom/","Conserva archivos existentes; no instala ni convierte.","NovaShop 0.6 · Consulta de configuración"};
+    const char *detail[]={display,storage,"sdmc:/switchrom/","Conserva archivos existentes; no instala ni convierte.","NovaShop 0.7.1 · Consulta de configuración"};
     ui_info(5,"Pantalla, almacenamiento y configuración actual",heads,detail,5,-1,"L / R  Sección     B  Inicio");
 }
 static void servers(int index){
-    const char *heads[]={"URL directa · HTTP / HTTPS","Buscar en catálogos online","Google Drive"};
-    const char *detail[]={"Pega el enlace de un archivo de tu servidor o NAS.","Fuentes de confianza en sdmc:/switch/NovaShop/servers.tsv","Integración pendiente · no disponible en esta versión."};
-    ui_info(2,"Fuentes personales",heads,detail,3,index,"L / R  Sección     A  Abrir fuente     B  Inicio");
+    const char *heads[]={"URL directa · HTTP / HTTPS","Actualizar catálogos online","Añadir catálogo TSV","Google Drive"};
+    const char *detail[]={"Pega el enlace de un archivo de tu servidor o NAS.","Consultar los índices de tus fuentes guardadas.","Pega la URL directa de un índice de tu servidor o NAS.","Integración pendiente · no disponible en esta versión."};
+    ui_info(2,"Fuentes personales",heads,detail,4,index,"L / R  Sección     A  Abrir fuente     B  Inicio");
 }
 static int startup_error(const char *msg){
     ui_transfer("NovaShop",msg,0,0,0,0);
@@ -490,8 +582,7 @@ int main(void) {
             switch(tab){
             case 0:ui_home(home_sel,last_status);break;
             case 1:
-                if(!shown)ui_note(*online_status?online_status:load_bad?"Falta catalog.tsv. Usa ZR para consultar tus fuentes online.":"");
-                ui_catalog(names,visible,shown,selected,cat,query);break;
+                ui_catalog(names,visible,shown,selected,cat,query,*online_status?online_status:load_bad?"Falta catalog.tsv. Puedes añadir una fuente en Servidores.":"");break;
             case 2:servers(server_sel);break;
             case 3:ui_transfer(last_name,*last_status?last_status:"Tu próxima descarga aparecerá aquí.",last_now,last_total,last_rate,0);break;
             case 4:ui_explorer(folder,sd_names,sd_details,isdir,sd_count,sd_selected);break;
@@ -527,7 +618,12 @@ int main(void) {
             if(b&HidNpadButton_ZR){sync_catalogs();filter();dirty=1;}
             if(b&HidNpadButton_X){
                 char q[sizeof query]={0};
-                if(keyboard(q,sizeof q,"Buscar por nombre (vacío para limpiar)")){strcpy(query,q);filter();}
+                if(keyboard(q,sizeof q,"Buscar en tus catálogos por nombre")){
+                    strcpy(query,q);
+                    cat=CAT_ALL;
+                    if(*query)sync_catalogs();
+                    filter();
+                }
                 dirty=1;
             }
             if(shown&&(b&HidNpadButton_A)){
@@ -536,10 +632,18 @@ int main(void) {
                 dirty=1;
             }
         }else if(tab==2){
-            if(b&HidNpadButton_Up){server_sel=(server_sel+2)%3;dirty=1;}
-            if(b&HidNpadButton_Down){server_sel=(server_sel+1)%3;dirty=1;}
+            if(b&HidNpadButton_Up){server_sel=(server_sel+3)%4;dirty=1;}
+            if(b&HidNpadButton_Down){server_sel=(server_sel+1)%4;dirty=1;}
             if((b&HidNpadButton_A)&&server_sel==0){if(direct()){back=2;tab=3;}dirty=1;}
             else if((b&HidNpadButton_A)&&server_sel==1){sync_catalogs();filter();tab=1;dirty=1;}
+            else if((b&HidNpadButton_A)&&server_sel==2){
+                char url[2048]={0};
+                if(keyboard(url,sizeof url,"URL directa de tu catálogo TSV")){
+                    if(add_source(url))sync_catalogs();
+                    cat=CAT_ALL;*query=0;filter();tab=1;
+                }
+                dirty=1;
+            }
         }else if(tab==4){
             if(sd_count&&(b&HidNpadButton_Up)){sd_selected=(sd_selected+sd_count-1)%sd_count;dirty=1;}
             if(sd_count&&(b&HidNpadButton_Down)){sd_selected=(sd_selected+1)%sd_count;dirty=1;}
