@@ -2,26 +2,37 @@ name: Build NovaShop
 on:
   push:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    container: devkitpro/devkita64:latest
+    timeout-minutes: 10
+    # This image already ships switch-dev and switch-curl.
+    container: devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282
     strategy:
       fail-fast: false
       matrix:
         platform: [S1, S2]
     steps:
       - uses: actions/checkout@v4
-      - name: Install dependencies
-        run: |
-          dkp-pacman -Syu --noconfirm
-          dkp-pacman -S --needed --noconfirm switch-dev switch-curl
+        with:
+          persist-credentials: false
+      - name: Verify bundled libcurl
+        run: dkp-pacman -Q switch-curl
       - name: Install ounce-devkit
         if: matrix.platform == 'S2'
         run: |
-          git clone --depth 1 https://github.com/ouncebrew/ounce-devkit.git /tmp/ounce-devkit
-          cd /tmp/ounce-devkit
-          sh install.sh
+          git init /tmp/ounce-devkit
+          git -C /tmp/ounce-devkit fetch --depth 1 https://github.com/ouncebrew/ounce-devkit.git 707bcc9f2ce4042bd34eff03b6d3f7eb2670aa2b
+          git -C /tmp/ounce-devkit checkout --detach FETCH_HEAD
+          for delay in 2 5 10; do
+            if sh /tmp/ounce-devkit/install.sh; then exit 0; fi
+            sleep "$delay"
+          done
+          exit 1
       - name: Build
         run: make PLATFORM=${{ matrix.platform }}
       - uses: actions/upload-artifact@v4
