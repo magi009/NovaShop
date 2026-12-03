@@ -1,0 +1,3 @@
+# Google Drive provider
+
+Support user-authorized file and folder links from drive.google.com. Use Drive API v3 files.list with parent ID, pagination and trashed=false; files.get with alt=media for binary downloads. Public shared folders may use a restricted API key; private folders require OAuth authorization with appropriate read access. Respect canDownload, quotas and access restrictions. Never commit credentials. Preserve file names and nested directories under sdmc:/switchrom/; reuse the download queue. Do not install or execute files. Show explicit errors for expired authorization, unavailable files and quota limits. Status: design only, not yet integrated or tested on kaiHEN.
