@@ -1,26 +1,40 @@
+.DEFAULT_GOAL := all
+PLATFORM ?= S1
+
 ifeq ($(strip $(DEVKITPRO)),)
 $(error DEVKITPRO is not set)
 endif
+
 ifeq ($(PLATFORM),S2)
 include $(DEVKITPRO)/libounce/switch2_rules
-TARGET := NovaShop_S2
-ARCH := $(SWITCH2_CPU)
-SDK := $(DEVKITPRO)/libounce
-else
+ARCH := $(SWITCH2_CPU) -mtp=soft -fPIE
+else ifeq ($(PLATFORM),S1)
 include $(DEVKITPRO)/libnx/switch_rules
-TARGET := NovaShop_S1
-ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft
-SDK := $(DEVKITPRO)/libnx
+ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
+else
+$(error Unsupported PLATFORM "$(PLATFORM)"; expected S1 or S2)
 endif
-PORT := $(DEVKITPRO)/portlibs/switch
-CFLAGS := -O2 -Wall -ffunction-sections -fdata-sections $(ARCH) -I$(SDK)/include -I$(PORT)/include
-LDFLAGS := -specs=$(SDK)/switch.specs $(ARCH) -Wl,--gc-sections -L$(SDK)/lib -L$(PORT)/lib
-LIBS := $(shell PKG_CONFIG_PATH=$(PORT)/lib/pkgconfig pkg-config --static --libs libcurl) -lnx
+
+TARGET := NovaShop_$(PLATFORM)
+OBJ := build/$(PLATFORM)/main.o
+CPPFLAGS += -D__SWITCH__ -I$(LIBNX)/include -I$(PORTLIBS)/include
+CFLAGS += $(ARCH) -O2 -Wall -ffunction-sections -fdata-sections
+LDFLAGS += -specs=$(LIBNX)/switch.specs $(ARCH) -Wl,--gc-sections
+LIBS := $(shell PKG_CONFIG_LIBDIR=$(PORTLIBS)/lib/pkgconfig pkg-config --static --libs libcurl) -lnx
+
 .PHONY: all clean
 all: $(TARGET).nro
-$(TARGET).elf: source/main.c
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LIBS)
+
+$(OBJ): source/main.c Makefile
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(TARGET).elf: $(OBJ)
+	$(CC) $(LDFLAGS) -o $@ $^ $(OVERLAY_LIBPATHS) -L$(LIBNX)/lib -L$(PORTLIBS)/lib $(LIBS)
+
 $(TARGET).nro: $(TARGET).elf
 	elf2nro $< $@
+
 clean:
+	rm -rf build/S1 build/S2
 	rm -f NovaShop_S1.elf NovaShop_S1.nro NovaShop_S2.elf NovaShop_S2.nro
