@@ -1,0 +1,31 @@
+name: Build NovaShop
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [S1, S2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          dkp-pacman -Syu --noconfirm
+          dkp-pacman -S --needed --noconfirm switch-dev switch-curl
+      - name: Install ounce-devkit
+        if: matrix.platform == 'S2'
+        run: |
+          git clone --depth 1 https://github.com/ouncebrew/ounce-devkit.git /tmp/ounce-devkit
+          cd /tmp/ounce-devkit
+          sh install.sh
+      - name: Build
+        run: make PLATFORM=${{ matrix.platform }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NovaShop-${{ matrix.platform }}
+          path: NovaShop_${{ matrix.platform }}.nro
+          if-no-files-found: error
