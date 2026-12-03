@@ -9,6 +9,8 @@
 #include <errno.h>
 #include <time.h>
 #include <stdint.h>
+#include <dirent.h>
+#include <sys/statvfs.h>
 #include "ui.h"
 static PadState pad;
 typedef struct {const char *name; time_t start; time_t last_draw; int cancelled;} DownloadView;
@@ -219,55 +221,105 @@ finish:
     }
 }
 
-static void transfer_result(void) {
-    ui_transfer(last_name,ui_message[0]?ui_message:"NO HAY DESCARGAS EN ESTA SESION",last_now,last_total,last_rate,0);
-    while(appletMainLoop()) {
-        padUpdate(&pad);
-        if(padGetButtonsDown(&pad)&HidNpadButton_B)break;
-        svcSleepThread(16000000);
-    }
-}
-static void catalog(void) {
+static char last_status[256];
+static char names[128][240],urls[128][2048],query[160];
+static int total_entries,shown,visible[128],cat,selected;
+static int load_bad;
+static void read_catalog(void) {
+    total_entries=0;
     FILE *f=fopen("sdmc:/switch/NovaShop/catalog.tsv","r");
-    static char names[64][240],urls[64][2048];
-    char line[2400],saved[sizeof ui_message];
-    memcpy(saved,ui_message,sizeof saved);
-    int count=0,selected=0;
-    const int has_catalog=f!=NULL;
-    if(f) {
-        while(count<64&&fgets(line,sizeof line,f)) {
-            char *tab=strchr(line,'\t');
-            if(!tab)continue;
-            *tab++=0;
-            tab[strcspn(tab,"\r\n")]=0;
-            if(strlen(line)>=sizeof names[0]||strlen(tab)>=sizeof urls[0]||
-                !safe_name(line)||!supported_url(tab))continue;
-            strcpy(names[count],line);
-            strcpy(urls[count],tab);
-            ++count;
+    load_bad=!f;
+    if(!f)return;
+    char linebuf[2400];
+    while(total_entries<128&&fgets(linebuf,sizeof linebuf,f)){
+        // Don't load a record cut in the middle of a line.
+        if(!strchr(linebuf,'\n')&&!feof(f)){
+            int c;while((c=fgetc(f))!=EOF&&c!='\n'){}
+            continue;
         }
-        fclose(f);
+        char *v=strchr(linebuf,'\t');
+        if(!v)continue;
+        *v++=0;v[strcspn(v,"\r\n")]=0;
+        if(strlen(v)>=sizeof urls[0]||!safe_name(linebuf)||!supported_url(v))continue;
+        strcpy(names[total_entries],linebuf);strcpy(urls[total_entries],v);++total_entries;
     }
-    if(!count)ui_note(has_catalog?"CATALOGO VACIO":"NO SE ENCONTRO EL CATALOGO");
-    int dirty=1;
-    while(appletMainLoop()) {
-        if(dirty){ui_catalog(names,count,selected);dirty=0;}
-        padUpdate(&pad);
-        u64 buttons=padGetButtonsDown(&pad);
-        if(buttons&HidNpadButton_B)break;
-        if(count && buttons&HidNpadButton_Up){selected=(selected+count-1)%count;dirty=1;}
-        if(count && buttons&HidNpadButton_Down){selected=(selected+1)%count;dirty=1;}
-        if(count && buttons&HidNpadButton_A){
-            download(urls[selected],names[selected]);
-            transfer_result();
-            dirty=1;
-        }
-        svcSleepThread(16000000);
-    }
-    if(!count)memcpy(ui_message,saved,sizeof saved);
+    fclose(f);
 }
-static int startup_error(const char *msg) {
-    ui_transfer("NOVASHOP",msg,0,0,0,0);
+static int contains(const char *s,const char *needle){
+    size_t n=strlen(needle);
+    if(!n)return 1;
+    for(;*s;s++)if(!strncasecmp(s,needle,n))return 1;
+    return 0;
+}
+static void filter(void){
+    shown=0;selected=0;
+    for(int i=0;i<total_entries;i++)
+        if((cat==CAT_ALL||cat==kind(names[i]))&&contains(names[i],query))visible[shown++]=i;
+}
+static void remember_result(void){
+    snprintf(last_status,sizeof last_status,"%s",ui_message);
+}
+static int direct(void){
+    char url[2048]={0},name[240]={0};
+    if(!keyboard(url,sizeof url,"Enlace directo HTTP o HTTPS")||!keyboard(name,sizeof name,"Nombre del archivo"))return 0;
+    download(url,name);
+    remember_result();
+    return 1;
+}
+#define SD_ROOT "sdmc:/switchrom"
+static char folder[440]=SD_ROOT, sd_names[128][240], sd_details[128][80];
+static const char *sd_titles[128],*sd_sub[128];
+static int isdir[128],sd_count,sd_selected;
+static void list_sd(void){
+    sd_count=sd_selected=0;
+    DIR *d=opendir(folder);
+    if(!d)return;
+    struct dirent *ent;
+    while(sd_count<128&&(ent=readdir(d))){
+        const char *n=ent->d_name;
+        if(!safe_name(n))continue;
+        char path[720];int len=snprintf(path,sizeof path,"%s/%s",folder,n);
+        struct stat st;
+        if(len<0||(size_t)len>=sizeof path||stat(path,&st)!=0)continue;
+        int j=sd_count++;
+        memcpy(sd_names[j],n,strlen(n)+1);
+        isdir[j]=S_ISDIR(st.st_mode);
+        if(isdir[j]) snprintf(sd_details[j],sizeof sd_details[j],"Carpeta");
+        else snprintf(sd_details[j],sizeof sd_details[j],"Archivo · %.2f MiB",(double)st.st_size/1048576);
+        sd_titles[j]=sd_names[j];sd_sub[j]=sd_details[j];
+    }
+    closedir(d);
+}
+static void sd_parent(void){
+    if(strlen(folder)<=sizeof SD_ROOT-1)return;
+    char *p=strrchr(folder,'/');if(p)*p=0;
+    list_sd();
+}
+static void sd_open(void){
+    if(!sd_count||!isdir[sd_selected])return;
+    size_t len=strlen(folder),entry=strlen(sd_names[sd_selected]);
+    if(len+entry+2>sizeof folder)return;
+    folder[len]='/';memcpy(folder+len+1,sd_names[sd_selected],entry+1);list_sd();
+}
+static void settings(void){
+    char storage[100],display[100];
+    struct statvfs st;
+    if(statvfs("sdmc:/",&st)==0){
+        double block=(double)(st.f_frsize?st.f_frsize:st.f_bsize);
+        snprintf(storage,sizeof storage,"%.1f GiB disponibles de %.1f GiB",st.f_bavail*block/1073741824.,st.f_blocks*block/1073741824.);
+    }else snprintf(storage,sizeof storage,"No se pudo consultar la microSD.");
+    snprintf(display,sizeof display,"%d × %d · Horizontal 16:9",FW,FH);
+    const char *heads[]={"Pantalla","Espacio en microSD","Carpeta de descarga","Seguridad de descarga","Acerca de"};
+    const char *detail[]={display,storage,"sdmc:/switchrom/","Conserva archivos existentes; no instala ni convierte.","NovaShop 0.6 · Consulta de configuración"};
+    ui_info(5,"Pantalla, almacenamiento y configuración actual",heads,detail,5,-1,"L / R  Sección     B  Inicio");
+}
+static void servers(int index){
+    const char *heads[]={"URL directa · HTTP / HTTPS","Catálogo local de enlaces","Google Drive"};
+    const char *detail[]={"Pega el enlace de un archivo de tu servidor o NAS.","Archivo de configuración: sdmc:/switch/NovaShop/catalog.tsv","Integración pendiente · no disponible en esta versión."};
+    ui_info(2,"Fuentes personales",heads,detail,3,index,"L / R  Sección     A  Abrir fuente     B  Inicio");
+}
+static int startup_error(const char *msg){
+    ui_transfer("NovaShop",msg,0,0,0,0);
     while(appletMainLoop()){
         padUpdate(&pad);
         if(padGetButtonsDown(&pad)&(HidNpadButton_B|HidNpadButton_Plus))break;
@@ -293,34 +345,80 @@ int main(void) {
     }
     r=socketInitializeDefault();
     if(R_FAILED(r)){
-        ui_note("NO SE PUDO INICIAR LA RED (%08x)",r);
+        ui_note("No se pudo iniciar la red (%08x)",r);
         return startup_error(ui_message);
     }
     if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK){
         socketExit();
-        return startup_error("NO SE PUDO INICIAR EL DESCARGADOR");
+        return startup_error("No se pudo iniciar el descargador.");
     }
-    if(mkdir("sdmc:/switchrom",0777)!=0&&errno!=EEXIST)
-        ui_note("NO SE PUDO CREAR LA CARPETA: %s",strerror(errno));
-    int dirty=1,sel=0;
-    while(appletMainLoop()) {
-        if(dirty){ui_home(sel,last_name,ui_message);dirty=0;}
-        padUpdate(&pad);
-        u64 buttons=padGetButtonsDown(&pad);
-        if(buttons&HidNpadButton_Plus)break;
-        if(buttons&HidNpadButton_Left){sel=(sel+2)%3;dirty=1;}
-        if(buttons&HidNpadButton_Right){sel=(sel+1)%3;dirty=1;}
-        if((buttons&HidNpadButton_X)||((buttons&HidNpadButton_A)&&sel==1)){
-            catalog();dirty=1;
-        } else if((buttons&HidNpadButton_Y)||((buttons&HidNpadButton_A)&&sel==2)){
-            transfer_result();dirty=1;
-        } else if((buttons&HidNpadButton_A)&&sel==0){
-            char url[2048]={0},name[240]={0};
-            if(keyboard(url,sizeof url,"URL del servidor personal")&&keyboard(name,sizeof name,"Nombre del archivo")){
-                download(url,name);
-                transfer_result();
+    if(mkdir(SD_ROOT,0777)!=0&&errno!=EEXIST)ui_note("No se pudo crear la carpeta: %s",strerror(errno));
+    read_catalog();filter();
+    int dirty=1,tab=0,home_sel=0,server_sel=0,back=0;
+    while(appletMainLoop()){
+        if(dirty){
+            switch(tab){
+            case 0:ui_home(home_sel,last_status);break;
+            case 1:
+                if(!shown)ui_note(load_bad?"No se encontró catalog.tsv.":"");
+                ui_catalog(names,visible,shown,selected,cat,query);break;
+            case 2:servers(server_sel);break;
+            case 3:ui_transfer(last_name,*last_status?last_status:"Tu próxima descarga aparecerá aquí.",last_now,last_total,last_rate,0);break;
+            case 4:
+                if(sd_count)ui_info(4,folder,sd_titles,sd_sub,sd_count,sd_selected,"L / R  Sección     A  Abrir carpeta     B  Subir");
+                else{
+                    const char *heads[]={"Carpeta vacía o no disponible"};
+                    const char *desc[]={"Los archivos descargados aparecerán aquí."};
+                    ui_info(4,folder,heads,desc,1,-1,"L / R  Sección     B  Subir");
+                }
+                break;
+            case 5:settings();break;
             }
+            dirty=0;
+        }
+        padUpdate(&pad);
+        u64 b=padGetButtonsDown(&pad);
+        if(b&HidNpadButton_Plus)break;
+        if(b&(HidNpadButton_L|HidNpadButton_R)){
+            tab=(tab+(b&HidNpadButton_L?N_TABS-1:1))%N_TABS;
+            if(tab==4)list_sd();
+            if(tab==1){read_catalog();filter();}
+            back=0;dirty=1;
+        }else if(b&HidNpadButton_B){
+            if(tab==4&&strlen(folder)>sizeof SD_ROOT-1)sd_parent();
+            else {tab=tab==3?back:0;back=0;}
             dirty=1;
+        }else if(tab==0){
+            if(b&HidNpadButton_Left){home_sel=(home_sel+CAT_COUNT-1)%CAT_COUNT;dirty=1;}
+            if(b&HidNpadButton_Right){home_sel=(home_sel+1)%CAT_COUNT;dirty=1;}
+            if(b&(HidNpadButton_Up|HidNpadButton_Down)){home_sel=(home_sel+3)%CAT_COUNT;dirty=1;}
+            if(b&HidNpadButton_A){cat=home_sel;*query=0;read_catalog();filter();tab=1;dirty=1;}
+            else if(b&HidNpadButton_X){if(direct()){back=0;tab=3;}dirty=1;}
+            else if(b&HidNpadButton_Y){back=0;tab=3;dirty=1;}
+        }else if(tab==1){
+            if(shown&&(b&HidNpadButton_Left)){selected=(selected+shown-1)%shown;dirty=1;}
+            if(shown&&(b&HidNpadButton_Right)){selected=(selected+1)%shown;dirty=1;}
+            if(shown&&(b&HidNpadButton_Up)){selected=selected>=4?selected-4:selected;dirty=1;}
+            if(shown&&(b&HidNpadButton_Down)){if(selected+4<shown)selected+=4;dirty=1;}
+            if(b&HidNpadButton_Y){cat=(cat+1)%CAT_COUNT;filter();dirty=1;}
+            if(b&HidNpadButton_X){
+                char q[sizeof query]={0};
+                if(keyboard(q,sizeof q,"Buscar por nombre (vacío para limpiar)")){strcpy(query,q);filter();}
+                dirty=1;
+            }
+            if(shown&&(b&HidNpadButton_A)){
+                int i=visible[selected];download(urls[i],names[i]);remember_result();
+                back=1;tab=3;dirty=1;
+            }
+        }else if(tab==2){
+            if(b&HidNpadButton_Up){server_sel=(server_sel+2)%3;dirty=1;}
+            if(b&HidNpadButton_Down){server_sel=(server_sel+1)%3;dirty=1;}
+            if((b&HidNpadButton_A)&&server_sel==0){if(direct()){back=2;tab=3;}dirty=1;}
+            else if((b&HidNpadButton_A)&&server_sel==1){read_catalog();filter();tab=1;dirty=1;}
+        }else if(tab==4){
+            if(sd_count&&(b&HidNpadButton_Up)){sd_selected=(sd_selected+sd_count-1)%sd_count;dirty=1;}
+            if(sd_count&&(b&HidNpadButton_Down)){sd_selected=(sd_selected+1)%sd_count;dirty=1;}
+            if(b&HidNpadButton_A){sd_open();dirty=1;}
         }
         svcSleepThread(16000000);
     }
