@@ -1,4 +1,4 @@
-# NovaShop 0.7.1
+# NovaShop 0.7.2
 
 Gestor de descargas de archivos personales para Switch. No instala ni convierte archivos.
 
@@ -29,3 +29,9 @@ Los archivos van a `sdmc:/switchrom/Switch 1/` o `sdmc:/switchrom/Switch 2/`. El
 Al terminar de bajar un ZIP o RAR, o al seleccionarlo en el explorador, puedes abrir su lista de archivos, descomprimir a una carpeta nueva o borrar el comprimido con confirmación. Puedes cancelar la extracción con B o X. No se sobrescriben archivos previos ni se borran los comprimidos al extraer. La portada BMP es opcional; también puedes usar el nombre sin .zip/.rar para la portada. Por ejemplo, una portada para `Mi juego.xci.zip` puede llamarse `Mi juego.xci.bmp`.
 
 NovaShop pide clave para ZIP compatibles cuando se requiere; no la guarda. No se admiten RAR cifrados ni se garantiza WinZip AES en el paquete de Switch. Los comprimidos se abren para inspeccionar, no para ejecutar juegos.
+
+## Listo al arrancar, sin pegar enlaces
+
+Pulsa **ZL** en Inicio para descargar un archivo de texto pequeño directo del repositorio NovaShop. Usa **Catálogo → X** para buscar `Moonlight`, `NX Shell`, `JKSV`, `NXMP` o `Prueba NovaShop` sin configurar una fuente. Las cuatro aplicaciones son homebrew público para Switch original; que se puedan descargar desde NovaShop en Switch 2 no garantiza que se ejecuten en ella. El catálogo incorporado no indexa juegos comerciales ni promete acceso a descargas que no publican los autores.
+
+Fuentes originales: [Moonlight](https://github.com/XITRIX/Moonlight-Switch/releases/tag/v1.5.0), [NX-Shell](https://github.com/joel16/NX-Shell/releases/tag/4.01), [JKSV](https://github.com/J-D-K/JKSV/releases/tag/12/02/2025) y [NXMP](https://github.com/proconsule/nxmp/releases/tag/v0.9.3).

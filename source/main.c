@@ -232,7 +232,6 @@ static char last_status[256];
 enum { ENTRY_MAX=256, LOCAL_MAX=128 };
 static char names[ENTRY_MAX][240],urls[ENTRY_MAX][2048],aliases[ENTRY_MAX][240],query[160];
 static int total_entries,local_total,shown,visible[ENTRY_MAX],platform[ENTRY_MAX],cat,selected;
-static int load_bad;
 static void add_catalog_line(char *linebuf){
     if(total_entries>=ENTRY_MAX||*linebuf=='#')return;
     char *v=strchr(linebuf,'\t');
@@ -256,10 +255,27 @@ static void add_catalog_line(char *linebuf){
     snprintf(aliases[total_entries],sizeof aliases[0],"%s",title?title:"");
     platform[total_entries++]=plat;
 }
+#define NOVA_TEST_NAME "Prueba_NovaShop.txt"
+static const char *const built_in[]={
+#ifdef __SWITCH2__
+    NOVA_TEST_NAME "\thttps://raw.githubusercontent.com/magi009/NovaShop/a6290149595789d323c77984b2177815716f46a7/README.md\tswitch2\tPrueba NovaShop conexión diagnóstico",
+#else
+    NOVA_TEST_NAME "\t__TEST_URL__\tswitch1\tPrueba NovaShop conexión diagnóstico",
+#endif
+    "Moonlight-Switch.nro\thttps://github.com/XITRIX/Moonlight-Switch/releases/download/v1.5.0/Moonlight-Switch.nro\tswitch1\tMoonlight transmisión streaming",
+    "NX-Shell.nro\thttps://github.com/joel16/NX-Shell/releases/download/4.01/NX-Shell.nro\tswitch1\tNX Shell explorador archivos",
+    "JKSV.nro\thttps://github.com/J-D-K/JKSV/releases/download/12/02/2025/JKSV.nro\tswitch1\tJKSV respaldo partidas",
+    "NXMP-0.9.3.zip\thttps://github.com/proconsule/nxmp/releases/download/v0.9.3/nxmp-0.9.3.zip\tswitch1\tNXMP reproductor multimedia",
+};
 static void read_catalog(void){
     total_entries=0;
+    // These release links and the test file are available before any setup.
+    for(size_t i=0;i<sizeof built_in/sizeof *built_in;i++){
+        char row[2400];
+        snprintf(row,sizeof row,"%s",built_in[i]);
+        add_catalog_line(row);
+    }
     FILE *f=fopen("sdmc:/switch/NovaShop/catalog.tsv","r");
-    load_bad=!f;
     if(f){
         char row[2400];
         while(total_entries<LOCAL_MAX&&fgets(row,sizeof row,f)){
@@ -326,7 +342,7 @@ static void sync_catalogs(void){
     FILE *f=fopen("sdmc:/switch/NovaShop/servers.tsv","r");
     if(!f){
         snprintf(online_status,sizeof online_status,"%s",
-                 errno==ENOENT?"Sin fuente online. Ve a Servidores > Añadir catálogo TSV.":"No se pudo abrir servers.tsv en la microSD.");
+                 errno==ENOENT?"Buscando en el catálogo incluido. Las fuentes adicionales son opcionales.":"No se pudo abrir servers.tsv; el catálogo incluido sigue disponible.");
         return;
     }
     char url[2048];int tried=0,ok=0,cancel=0,pages=0,empty=0;
@@ -364,7 +380,7 @@ static void sync_catalogs(void){
     }
     fclose(f);
     if(cancel)snprintf(online_status,sizeof online_status,"Consulta cancelada.");
-    else if(!tried)snprintf(online_status,sizeof online_status,"No hay enlaces válidos. Añade una URL HTTP/HTTPS al catálogo TSV.");
+    else if(!tried)snprintf(online_status,sizeof online_status,"Catálogo incluido disponible. No hay fuentes adicionales válidas.");
     else if(!ok&&last_http)snprintf(online_status,sizeof online_status,"No se pudo abrir el catálogo: HTTP %ld. Revisa el enlace o el acceso.",last_http);
     else if(!ok&&pages)snprintf(online_status,sizeof online_status,"La fuente devolvió una página web, no un archivo TSV.");
     else if(!ok&&last_error==CURLE_WRITE_ERROR)snprintf(online_status,sizeof online_status,"El catálogo superó el límite de 128 KiB o no se pudo leer.");
@@ -530,7 +546,7 @@ static void settings(void){
     }else snprintf(storage,sizeof storage,"No se pudo consultar la microSD.");
     snprintf(display,sizeof display,"%d × %d · Horizontal 16:9",FW,FH);
     const char *heads[]={"Pantalla","Espacio en microSD","Carpeta de descarga","Seguridad de descarga","Acerca de"};
-    const char *detail[]={display,storage,"sdmc:/switchrom/","Conserva archivos existentes; no instala ni convierte.","NovaShop 0.7.1 · Consulta de configuración"};
+    const char *detail[]={display,storage,"sdmc:/switchrom/","Conserva archivos existentes; no instala ni convierte.","NovaShop 0.7.2 · Consulta de configuración"};
     ui_info(5,"Pantalla, almacenamiento y configuración actual",heads,detail,5,-1,"L / R  Sección     B  Inicio");
 }
 static void servers(int index){
@@ -582,7 +598,7 @@ int main(void) {
             switch(tab){
             case 0:ui_home(home_sel,last_status);break;
             case 1:
-                ui_catalog(names,visible,shown,selected,cat,query,*online_status?online_status:load_bad?"Falta catalog.tsv. Puedes añadir una fuente en Servidores.":"");break;
+                ui_catalog(names,visible,shown,selected,cat,query,*online_status?online_status:"Catálogo incluido · listo para buscar.");break;
             case 2:servers(server_sel);break;
             case 3:ui_transfer(last_name,*last_status?last_status:"Tu próxima descarga aparecerá aquí.",last_now,last_total,last_rate,0);break;
             case 4:ui_explorer(folder,sd_names,sd_details,isdir,sd_count,sd_selected);break;
@@ -608,7 +624,14 @@ int main(void) {
             if(b&(HidNpadButton_Up|HidNpadButton_Down)){home_sel=(home_sel+3)%CAT_COUNT;dirty=1;}
             if(b&HidNpadButton_A){cat=home_sel;*query=0;filter();tab=1;dirty=1;}
             else if(b&HidNpadButton_X){if(direct()){back=0;tab=3;}dirty=1;}
-            else if(b&HidNpadButton_Y){back=0;tab=3;dirty=1;}
+            else if(b&HidNpadButton_ZL){
+                if(total_entries>0){
+                    char sample[100];
+                    snprintf(sample,sizeof sample,"Prueba_NovaShop_%lld.txt",(long long)time(NULL));
+                    if(start_download(urls[0],sample,platform[0])){back=0;tab=3;}
+                }
+                dirty=1;
+            }else if(b&HidNpadButton_Y){back=0;tab=3;dirty=1;}
         }else if(tab==1){
             if(shown&&(b&HidNpadButton_Left)){selected=(selected+shown-1)%shown;dirty=1;}
             if(shown&&(b&HidNpadButton_Right)){selected=(selected+1)%shown;dirty=1;}
