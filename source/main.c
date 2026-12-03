@@ -15,7 +15,92 @@
 #include "ui.h"
 static PadState pad;
 typedef struct {const char *name; time_t start; time_t last_draw; int cancelled;} DownloadView;
-typedef struct { FILE *stream; char prefix[512]; size_t prefix_len; int write_error; } DownloadFile;
+typedef struct { uint64_t size; int has_size,has_hash; unsigned char sha[32]; } DownloadExpected;
+enum { STOP_NONE,STOP_SPACE,STOP_LENGTH,STOP_HEADER };
+typedef struct {
+    FILE *stream;
+    char prefix[512];
+    size_t prefix_len;
+    int write_error, stopped, has_free, has_length, response, encoded;
+    uint64_t accepted, free_bytes, length;
+    const DownloadExpected *expected;
+    Sha256Context hash;
+} DownloadFile;
+static int parse_size(const char *p,size_t n,uint64_t *out){
+    while(n&&(*p==' '||*p=='\t')){++p;--n;}
+    while(n&&(p[n-1]=='\r'||p[n-1]=='\n'||p[n-1]==' '||p[n-1]=='\t'))--n;
+    if(!n)return 0;
+    uint64_t x=0;
+    for(size_t i=0;i<n;i++){
+        if(p[i]<'0'||p[i]>'9')return 0;
+        unsigned d=(unsigned)(p[i]-'0');
+        if(x>((uint64_t)INT64_MAX-d)/10)return 0;
+        x=x*10+d;
+    }
+    *out=x;return 1;
+}
+static int hex_digit(unsigned char c){
+    if(c>='0'&&c<='9')return c-'0';
+    if(c>='A'&&c<='F')return c-'A'+10;
+    if(c>='a'&&c<='f')return c-'a'+10;
+    return -1;
+}
+static int parse_hash(const char *p,unsigned char out[32]){
+    if(!p||strlen(p)!=64)return 0;
+    for(unsigned i=0;i<32;i++){
+        int a=hex_digit((unsigned char)p[i*2]),b=hex_digit((unsigned char)p[i*2+1]);
+        if(a<0||b<0)return 0;
+        out[i]=(unsigned char)((a<<4)|b);
+    }
+    return 1;
+}
+static int download_space(const char *mount,uint64_t *bytes){
+    struct statvfs v;
+    if(statvfs(mount,&v)!=0)return 0;
+    uint64_t unit=v.f_frsize?v.f_frsize:v.f_bsize;
+    if(!unit||v.f_bavail>UINT64_MAX/unit)return 0;
+    *bytes=v.f_bavail*unit;
+    return 1;
+}
+static int permitted_bytes(DownloadFile *f,uint64_t total){
+    if(f->has_free&&total>f->free_bytes){f->stopped=STOP_SPACE;return 0;}
+    if(f->expected&&f->expected->has_size&&total>f->expected->size){f->stopped=STOP_LENGTH;return 0;}
+    if(f->has_length&&total>f->length){f->stopped=STOP_LENGTH;return 0;}
+    return 1;
+}
+static size_t response_header(char *p,size_t unit,size_t count,void *arg){
+    DownloadFile *f=arg;
+    if(unit&&count>SIZE_MAX/unit)return 0;
+    size_t n=unit*count;
+    if(n>=9&&!memcmp(p,"HTTP/",5)){
+        const char *space=memchr(p,' ',n);
+        f->response=0;f->has_length=0;f->encoded=0;
+        if(space&&p+n-space>=4&&space[1]>='0'&&space[1]<='9'&&space[2]>='0'&&space[2]<='9'&&space[3]>='0'&&space[3]<='9')
+            f->response=(space[1]-'0')*100+(space[2]-'0')*10+space[3]-'0';
+        return n;
+    }
+    if(f->response!=200)return n;
+    if(n>15&&!strncasecmp(p,"Content-Length:",15)){
+        uint64_t len;
+        if(!parse_size(p+15,n-15,&len)||(f->has_length&&f->length!=len)){
+            f->stopped=STOP_HEADER;return 0;
+        }
+        f->length=len; f->has_length=1;
+    }else if(n>18&&!strncasecmp(p,"Transfer-Encoding:",18)){
+        // The transfer framing, not Content-Length, governs chunked responses.
+        f->encoded=1;
+    }else if((n==2&&p[0]=='\r'&&p[1]=='\n')||(n==1&&p[0]=='\n')){
+        if(f->encoded)f->has_length=0;
+        if(f->has_length){
+            if(f->expected&&f->expected->has_size&&f->length!=f->expected->size){
+                f->stopped=STOP_LENGTH;return 0;
+            }
+            if(!permitted_bytes(f,f->length))return 0;
+        }
+    }
+    return n;
+}
+
 static char last_name[240];
 static const char *const platform_path[]={"sdmc:/switchrom","sdmc:/switchrom/Switch 1","sdmc:/switchrom/Switch 2"};
 static int active_platform,last_success;
@@ -44,12 +129,16 @@ static size_t writer(char *ptr, size_t size, size_t count, void *userdata) {
     DownloadFile *file = userdata;
     if (size && count > SIZE_MAX / size) return 0;
     size_t bytes = size * count;
+    if(bytes>(uint64_t)INT64_MAX-file->accepted){file->stopped=STOP_LENGTH;return 0;}
+    if(!permitted_bytes(file,file->accepted+bytes))return 0;
     size_t copied = sizeof file->prefix - file->prefix_len;
     if (copied > bytes) copied = bytes;
     memcpy(file->prefix + file->prefix_len, ptr, copied);
     file->prefix_len += copied;
     size_t written = fwrite(ptr, 1, bytes, file->stream);
+    file->accepted+=written;
     if (written != bytes) file->write_error = errno ? errno : EIO;
+    if(written&&file->expected&&file->expected->has_hash)sha256ContextUpdate(&file->hash,ptr,written);
     return written;
 }
 
@@ -126,7 +215,7 @@ static int destination_available(const char *dest) {
 }
 
 static int keyboard(char *out,size_t size,const char *header){SwkbdConfig k;Result r=swkbdCreate(&k,0);if(R_FAILED(r))return 0;swkbdConfigMakePresetDefault(&k);swkbdConfigSetHeaderText(&k,header);r=swkbdShow(&k,out,size);swkbdClose(&k);return R_SUCCEEDED(r);}
-static void download(const char *url, const char *name) {
+static void download(const char *url,const char *name,const DownloadExpected *expected) {
     char dest[512];
     char part[128];
     snprintf(part,sizeof part,"%s/.novashop-XXXXXX",platform_path[active_platform]);
@@ -142,6 +231,13 @@ static void download(const char *url, const char *name) {
     snprintf(dest, sizeof dest, "%s/%s", platform_path[active_platform], name);
     if (!destination_available(dest)) return;
 
+    DownloadFile file={.expected=expected};
+    file.has_free=download_space(platform_path[active_platform],&file.free_bytes);
+    if(expected&&expected->has_size&&file.has_free&&expected->size>file.free_bytes){
+        ui_note("No hay espacio en microSD: necesita %.2f GiB y hay %.2f GiB.",expected->size/1073741824.0,file.free_bytes/1073741824.0);
+        return;
+    }
+    if(expected&&expected->has_hash)sha256ContextCreate(&file.hash);
     int fd = mkstemp(part);
     if (fd < 0) {
         ui_note("No se pudo crear el archivo temporal: %s", strerror(errno));
@@ -163,7 +259,7 @@ static void download(const char *url, const char *name) {
         ui_note("No se pudo iniciar la descarga.");
         return;
     }
-    DownloadFile file = {.stream = f};
+    file.stream=f;
     DownloadView view = {.name = name, .start = time(NULL), .last_draw = (time_t)-1};
     int https = !strncmp(url, "https://", 8);
     CURLcode rc;
@@ -174,6 +270,8 @@ static void download(const char *url, const char *name) {
     SETOPT(CURLOPT_URL, url);
     SETOPT(CURLOPT_WRITEFUNCTION, writer);
     SETOPT(CURLOPT_WRITEDATA, &file);
+    SETOPT(CURLOPT_HEADERFUNCTION, response_header);
+    SETOPT(CURLOPT_HEADERDATA, &file);
     SETOPT(CURLOPT_FAILONERROR, 1L);
     SETOPT(CURLOPT_FOLLOWLOCATION, 1L);
     SETOPT(CURLOPT_MAXREDIRS, 5L);
@@ -205,19 +303,36 @@ finish:
     int unexpected_html = !html_name(name) && (html_type(mime) || html_prefix(&file));
     curl_easy_cleanup(curl);
     int close_error = fclose(f) == 0 ? 0 : (errno ? errno : EIO);
+    unsigned char calculated[32];
+    int hash_bad=0;
+    if(rc==CURLE_OK&&expected&&expected->has_hash){
+        sha256ContextGetHash(&file.hash,calculated);
+        hash_bad=memcmp(calculated,expected->sha,sizeof calculated)!=0;
+    }
+    int error=file.write_error?file.write_error:close_error;
+    last_now=(curl_off_t)file.accepted;
+    if(file.has_length)last_total=(curl_off_t)file.length;
+    else if(expected&&expected->has_size)last_total=(curl_off_t)expected->size;
 
-    if (view.cancelled) ui_note("Descarga cancelada por el usuario.");
-    else if (file.write_error || close_error)
-        ui_note("No se pudo escribir en la microSD: %s", strerror(file.write_error ? file.write_error : close_error));
+    if(view.cancelled)ui_note("Descarga cancelada por el usuario.");
+    else if(file.stopped==STOP_SPACE||error==ENOSPC)ui_note("No hay espacio suficiente en la microSD.");
+    else if(file.stopped==STOP_LENGTH)ui_note("El tamaño servido no coincide con el tamaño esperado.");
+    else if(file.stopped==STOP_HEADER)ui_note("El servidor publicó un tamaño inválido o contradictorio.");
+    else if(error==EFBIG||(error&&file.accepted>=UINT64_C(4293918720)&&file.accepted<UINT64_C(4296015872)))
+        ui_note("La microSD rechazó el tamaño. FAT32 no admite archivos de 4 GiB o más.");
+    else if(error)ui_note("No se pudo escribir en la microSD: %s",strerror(error));
     else if (rc != CURLE_OK)
         ui_note("Descarga incompleta: %s (HTTP %ld)", curl_easy_strerror(rc), status);
     else if (status != 200) ui_note("El servidor no entrego el archivo: HTTP %ld.", status);
-    else if (unexpected_html) ui_note("El servidor devolvio una pagina web, no el archivo solicitado.");
-    else if (destination_available(dest)) {
+    else if(unexpected_html)ui_note("El servidor devolvió una página web, no el archivo solicitado.");
+    else if((file.has_length&&file.accepted!=file.length)||(expected&&expected->has_size&&file.accepted!=expected->size))
+        ui_note("El archivo recibido no coincide en tamaño. No se guardó.");
+    else if(hash_bad)ui_note("El SHA-256 no coincide. No se guardó el archivo.");
+    else if(destination_available(dest)) {
         if (rename(part, dest) == 0) {
             if(last_total<=0)last_total=last_now;
             last_success=1;
-            ui_note("Descarga completada.");
+            ui_note(expected&&expected->has_hash?"Descarga completada · SHA-256 verificado.":"Descarga completada.");
             return;
         }
         ui_note("No se pudo guardar el archivo final: %s", strerror(errno));
@@ -232,6 +347,7 @@ static char last_status[256];
 enum { ENTRY_MAX=256, LOCAL_MAX=128 };
 static char names[ENTRY_MAX][240],urls[ENTRY_MAX][2048],aliases[ENTRY_MAX][240],query[160];
 static int total_entries,local_total,shown,visible[ENTRY_MAX],platform[ENTRY_MAX],cat,selected;
+static DownloadExpected expectations[ENTRY_MAX];
 static void add_catalog_line(char *linebuf){
     if(total_entries>=ENTRY_MAX||*linebuf=='#')return;
     char *v=strchr(linebuf,'\t');
@@ -247,25 +363,37 @@ static void add_catalog_line(char *linebuf){
         if(!strcasecmp(target,"switch1")||!strcasecmp(target,"switch 1"))plat=1;
         else if(!strcasecmp(target,"switch2")||!strcasecmp(target,"switch 2"))plat=2;
     }
+    DownloadExpected expected={0};
+    if(title){
+        char *sz=strchr(title,'\t');
+        if(sz){
+            *sz++=0;
+            char *sha=strchr(sz,'\t');
+            if(sha)*sha++=0;
+            if(*sz){if(!parse_size(sz,strlen(sz),&expected.size))return;expected.has_size=1;}
+            if(sha&&*sha){if(!parse_hash(sha,expected.sha))return;expected.has_hash=1;}
+        }
+    }
     if(strlen(v)>=sizeof urls[0]||!safe_name(linebuf)||!supported_url(v))return;
     for(int i=0;i<total_entries;i++)
         if(platform[i]==plat&&!strcmp(names[i],linebuf)&&!strcmp(urls[i],v))return;
     strcpy(names[total_entries],linebuf);
     strcpy(urls[total_entries],v);
     snprintf(aliases[total_entries],sizeof aliases[0],"%s",title?title:"");
+    expectations[total_entries]=expected;
     platform[total_entries++]=plat;
 }
 #define NOVA_TEST_NAME "Prueba_NovaShop.txt"
 static const char *const built_in[]={
 #ifdef __SWITCH2__
-    NOVA_TEST_NAME "\thttps://raw.githubusercontent.com/magi009/NovaShop/a6290149595789d323c77984b2177815716f46a7/README.md\tswitch2\tPrueba NovaShop conexión diagnóstico",
+    NOVA_TEST_NAME "\thttps://raw.githubusercontent.com/magi009/NovaShop/a6290149595789d323c77984b2177815716f46a7/README.md\tswitch2\tPrueba NovaShop conexión diagnóstico\t3069\t0b7d860558664abfb1d728d2576e9cfcb1600637e83c72089cf2cf650d825cf9",
 #else
-    NOVA_TEST_NAME "\t__TEST_URL__\tswitch1\tPrueba NovaShop conexión diagnóstico",
+    NOVA_TEST_NAME "\thttps://raw.githubusercontent.com/magi009/NovaShop/a6290149595789d323c77984b2177815716f46a7/README.md\tswitch1\tPrueba NovaShop conexión diagnóstico\t3069\t0b7d860558664abfb1d728d2576e9cfcb1600637e83c72089cf2cf650d825cf9",
 #endif
-    "Moonlight-Switch.nro\thttps://github.com/XITRIX/Moonlight-Switch/releases/download/v1.5.0/Moonlight-Switch.nro\tswitch1\tMoonlight transmisión streaming",
-    "NX-Shell.nro\thttps://github.com/joel16/NX-Shell/releases/download/4.01/NX-Shell.nro\tswitch1\tNX Shell explorador archivos",
-    "JKSV.nro\thttps://github.com/J-D-K/JKSV/releases/download/12/02/2025/JKSV.nro\tswitch1\tJKSV respaldo partidas",
-    "NXMP-0.9.3.zip\thttps://github.com/proconsule/nxmp/releases/download/v0.9.3/nxmp-0.9.3.zip\tswitch1\tNXMP reproductor multimedia",
+    "Moonlight-Switch.nro\thttps://github.com/XITRIX/Moonlight-Switch/releases/download/v1.5.0/Moonlight-Switch.nro\tswitch1\tMoonlight transmisión streaming\t17677907\t594167a17b587d3bf828ea3477afbe71c114b4ef5d25940ea4ca831788d0af69",
+    "NX-Shell.nro\thttps://github.com/joel16/NX-Shell/releases/download/4.01/NX-Shell.nro\tswitch1\tNX Shell explorador archivos\t8575621",
+    "JKSV.nro\thttps://github.com/J-D-K/JKSV/releases/download/12/02/2025/JKSV.nro\tswitch1\tJKSV respaldo partidas\t10130471\ta2b7f6372a4b81f3c3194aa6f96f2824bdea853b9a8ebf8c4a008d0d865a0cbf",
+    "NXMP-0.9.3.zip\thttps://github.com/proconsule/nxmp/releases/download/v0.9.3/nxmp-0.9.3.zip\tswitch1\tNXMP reproductor multimedia\t45558017\t9a1dec7af9721ca6ad9f83788f9df0721f5be35017e719f08ff5bac0839d1b3f",
 };
 static void read_catalog(void){
     total_entries=0;
@@ -487,11 +615,11 @@ static int choose_platform(void){
     }
     return 0;
 }
-static int start_download(const char *url,const char *name,int plat){
+static int start_download(const char *url,const char *name,int plat,const DownloadExpected *expected){
     if(!plat)plat=choose_platform();
     if(!plat)return 0;
     active_platform=plat;
-    download(url,name);
+    download(url,name,expected);
     remember_result();
     if(last_success&&archive_name(name)){
         archive_menu(platform_path[plat],name);
@@ -502,7 +630,7 @@ static int start_download(const char *url,const char *name,int plat){
 static int direct(void){
     char url[2048]={0},name[240]={0};
     if(!keyboard(url,sizeof url,"Enlace directo HTTP o HTTPS")||!keyboard(name,sizeof name,"Nombre del archivo"))return 0;
-    return start_download(url,name,0);
+    return start_download(url,name,0,NULL);
 }
 #define SD_ROOT "sdmc:/switchrom"
 static char folder[440]=SD_ROOT, sd_names[128][240], sd_details[128][80];
@@ -546,7 +674,7 @@ static void settings(void){
     }else snprintf(storage,sizeof storage,"No se pudo consultar la microSD.");
     snprintf(display,sizeof display,"%d × %d · Horizontal 16:9",FW,FH);
     const char *heads[]={"Pantalla","Espacio en microSD","Carpeta de descarga","Seguridad de descarga","Acerca de"};
-    const char *detail[]={display,storage,"sdmc:/switchrom/","Conserva archivos existentes; no instala ni convierte.","NovaShop 0.7.2 · Consulta de configuración"};
+    const char *detail[]={display,storage,"sdmc:/switchrom/","Conserva archivos existentes; no instala ni convierte.","NovaShop 0.8 · Consulta de configuración"};
     ui_info(5,"Pantalla, almacenamiento y configuración actual",heads,detail,5,-1,"L / R  Sección     B  Inicio");
 }
 static void servers(int index){
@@ -628,7 +756,7 @@ int main(void) {
                 if(total_entries>0){
                     char sample[100];
                     snprintf(sample,sizeof sample,"Prueba_NovaShop_%lld.txt",(long long)time(NULL));
-                    if(start_download(urls[0],sample,platform[0])){back=0;tab=3;}
+                    if(start_download(urls[0],sample,platform[0],&expectations[0])){back=0;tab=3;}
                 }
                 dirty=1;
             }else if(b&HidNpadButton_Y){back=0;tab=3;dirty=1;}
@@ -651,7 +779,7 @@ int main(void) {
             }
             if(shown&&(b&HidNpadButton_A)){
                 int i=visible[selected];
-                if(start_download(urls[i],names[i],platform[i])){back=1;tab=3;}
+                if(start_download(urls[i],names[i],platform[i],&expectations[i])){back=1;tab=3;}
                 dirty=1;
             }
         }else if(tab==2){

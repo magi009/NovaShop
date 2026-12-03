@@ -1,4 +1,4 @@
-# NovaShop 0.7.2
+# NovaShop 0.8
 
 Gestor de descargas de archivos personales para Switch. No instala ni convierte archivos.
 
@@ -35,3 +35,9 @@ NovaShop pide clave para ZIP compatibles cuando se requiere; no la guarda. No se
 Pulsa **ZL** en Inicio para descargar un archivo de texto pequeño directo del repositorio NovaShop. Usa **Catálogo → X** para buscar `Moonlight`, `NX Shell`, `JKSV`, `NXMP` o `Prueba NovaShop` sin configurar una fuente. Las cuatro aplicaciones son homebrew público para Switch original; que se puedan descargar desde NovaShop en Switch 2 no garantiza que se ejecuten en ella. El catálogo incorporado no indexa juegos comerciales ni promete acceso a descargas que no publican los autores.
 
 Fuentes originales: [Moonlight](https://github.com/XITRIX/Moonlight-Switch/releases/tag/v1.5.0), [NX-Shell](https://github.com/joel16/NX-Shell/releases/tag/4.01), [JKSV](https://github.com/J-D-K/JKSV/releases/tag/12/02/2025) y [NXMP](https://github.com/proconsule/nxmp/releases/tag/v0.9.3).
+
+## Archivos normales y grandes
+
+Las descargas de URL directa y catálogo admiten cualquier extensión, sin instalar o ejecutar el archivo. Se comprueba el espacio disponible cuando la microSD y el servidor informan el espacio y el tamaño, respectivamente; se controla también durante la escritura. FAT32 no admite un único archivo de 4 GiB o más. Para pasar ese límite se necesita un sistema de archivos compatible, como exFAT en una consola que lo admita. No reformatees la microSD sin respaldarla.
+
+El catálogo acepta dos columnas opcionales posteriores al título: tamaño exacto en **bytes decimales** y SHA-256 de 64 caracteres hexadecimales. Ejemplo de estructura (separa columnas con tabuladores): `nombre<TAB>URL<TAB>switch2<TAB>título<TAB>tamaño_bytes<TAB>sha256`. Si el tamaño o el hash no coincide, no se publica el archivo final. Una descarga cancelada no deja un archivo incompleto visible ni se reanuda en esta versión.

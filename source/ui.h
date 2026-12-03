@@ -176,7 +176,7 @@ static void ui_home(int sel,const char *status){
     if(!ui_begin(0,"Tu biblioteca","Organiza y descarga desde tus fuentes personales."))return;
     fill(266,137,978,160,0x25294e,0x291a4b);
     for(int i=0;i<9;i++)box(1120+i*12,163+i*8,3,56,0x5f49a2);
-    text(289,150,15,680,"NOVASHOP  /  EDICIÓN 0.7.2",0xd6bdff);
+    text(289,150,15,680,"NOVASHOP  /  EDICIÓN 0.8",0xd6bdff);
     text(287,180,39,886,"Tus archivos en un solo lugar",fg);
     text(290,240,19,870,status&&*status?status:"Homebrew público y archivo de prueba listos, sin configurar fuentes.",0xd3cce7);
     for(int i=0;i<CAT_COUNT;i++){
@@ -281,10 +281,16 @@ static void ui_transfer(const char *name,const char *status,curl_off_t now,curl_
     text(545,167,34,667,name[0]?name:"Sin descargas",fg);
     text(547,225,18,668,status,accent);
     char v[100],size[100],eta[60];
-    if(total>0)snprintf(size,sizeof size,"%.2f de %.2f MiB     ·     %.0f%%",(double)now/1048576.,(double)total/1048576.,p*100);
-    else snprintf(size,sizeof size,"%.2f MiB     ·     Tamaño desconocido",(double)now/1048576.);
+    int gib=now>=1073741824LL||total>=1073741824LL;
+    double unit=gib?1073741824.0:1048576.0;
+    const char *unit_label=gib?"GiB":"MiB";
+    if(total>0)snprintf(size,sizeof size,"%.*f de %.*f %s     ·     %.0f%%",gib?3:2,(double)now/unit,gib?3:2,(double)total/unit,unit_label,p*100);
+    else snprintf(size,sizeof size,"%.2f %s     ·     Tamaño desconocido",(double)now/unit,unit_label);
     snprintf(v,sizeof v,"%.2f MiB/s",rate/1048576.);
-    if(rate>0&&total>now)snprintf(eta,sizeof eta,"%.0f s",(double)(total-now)/rate);
+    double secs=rate>0&&total>now?(double)(total-now)/rate:0;
+    if(secs>=3600&&secs<8640000){int n=(int)secs;snprintf(eta,sizeof eta,"%d h %02d min",n/3600,n/60%60);}
+    else if(secs>=60&&secs<3600){int n=(int)secs;snprintf(eta,sizeof eta,"%d min %02d s",n/60,n%60);}
+    else if(secs>0&&secs<60)snprintf(eta,sizeof eta,"%.0f s",secs);
     else strcpy(eta,"–");
     box(547,289,658,11,0x343750);
     if(p>0)box(547,289,(int)(658*p),11,accent);
