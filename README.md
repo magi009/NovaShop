@@ -1,4 +1,4 @@
-# NovaShop 0.6
+# NovaShop 0.7
 
 Gestor de descargas de archivos personales para Switch. No instala ni convierte archivos.
 
@@ -6,7 +6,7 @@ Gestor de descargas de archivos personales para Switch. No instala ni convierte 
 - Explora el catálogo TSV por categoría o por nombre, y usa enlaces directos HTTP/HTTPS.
 - La vista de descargas muestra una transferencia activa, progreso, velocidad, tiempo estimado y cancelación.
 - El explorador de microSD es de solo lectura y comienza en `sdmc:/switchrom/`.
-- Google Drive, selección múltiple, cola y pausa/reanudación no están disponibles en esta versión.
+- Google Drive, lanzamiento de juegos comerciales, selección múltiple, cola y pausa/reanudación no están disponibles en esta versión.
 
 ## Catálogo y portadas
 
@@ -17,3 +17,15 @@ En `sdmc:/switch/NovaShop/catalog.tsv`, escribe un nombre de archivo y un enlace
 L/R cambia de sección. En inicio, A abre una categoría, X abre la entrada de URL y Y abre Descargas. En Catálogo, X busca, Y cambia de categoría, A descarga. B vuelve o cancela la descarga activa.
 
 Las compilaciones se publican como artefactos de GitHub Actions. La compatibilidad en hardware debe verificarse por separado.
+
+## Fuentes online y carpetas separadas
+
+Crea `sdmc:/switch/NovaShop/servers.tsv` con una URL HTTP/HTTPS de catálogo por línea (máximo ocho fuentes). Usa solo fuentes propias o autorizadas. Los índices online usan el mismo TSV que el catálogo local: `nombre<TAB>URL<TAB>switch1` o `nombre<TAB>URL<TAB>switch2`. La tercera columna es opcional: si falta, NovaShop pregunta la plataforma antes de bajar. En Catálogo, ZR consulta los servidores y X filtra sus resultados por nombre. No es un buscador de sitios externos ni de juegos comerciales en la web abierta.
+
+Los archivos van a `sdmc:/switchrom/Switch 1/` o `sdmc:/switchrom/Switch 2/`. El explorador empieza en switchrom y muestra ambas carpetas.
+
+## ZIP / RAR
+
+Al terminar de bajar un ZIP o RAR, o al seleccionarlo en el explorador, puedes abrir su lista de archivos, descomprimir a una carpeta nueva o borrar el comprimido con confirmación. Puedes cancelar la extracción con B o X. No se sobrescriben archivos previos ni se borran los comprimidos al extraer. La portada BMP es opcional; también puedes usar el nombre sin .zip/.rar para la portada. Por ejemplo, una portada para `Mi juego.xci.zip` puede llamarse `Mi juego.xci.bmp`.
+
+NovaShop pide clave para ZIP compatibles cuando se requiere; no la guarda. No se admiten RAR cifrados ni se garantiza WinZip AES en el paquete de Switch. Los comprimidos se abren para inspeccionar, no para ejecutar juegos.

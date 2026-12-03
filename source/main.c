@@ -10,12 +10,15 @@
 #include <time.h>
 #include <stdint.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/statvfs.h>
 #include "ui.h"
 static PadState pad;
 typedef struct {const char *name; time_t start; time_t last_draw; int cancelled;} DownloadView;
 typedef struct { FILE *stream; char prefix[512]; size_t prefix_len; int write_error; } DownloadFile;
 static char last_name[240];
+static const char *const platform_path[]={"sdmc:/switchrom","sdmc:/switchrom/Switch 1","sdmc:/switchrom/Switch 2"};
+static int active_platform,last_success;
 static curl_off_t last_now, last_total;
 static double last_rate;
 static int progress(void *p, curl_off_t total, curl_off_t now, curl_off_t u, curl_off_t v) {
@@ -125,7 +128,10 @@ static int destination_available(const char *dest) {
 static int keyboard(char *out,size_t size,const char *header){SwkbdConfig k;Result r=swkbdCreate(&k,0);if(R_FAILED(r))return 0;swkbdConfigMakePresetDefault(&k);swkbdConfigSetHeaderText(&k,header);r=swkbdShow(&k,out,size);swkbdClose(&k);return R_SUCCEEDED(r);}
 static void download(const char *url, const char *name) {
     char dest[512];
-    char part[] = "sdmc:/switchrom/.novashop-XXXXXX";
+    char part[128];
+    snprintf(part,sizeof part,"%s/.novashop-XXXXXX",platform_path[active_platform]);
+    last_success=0;
+    snprintf(ui_destination,sizeof ui_destination,"%s/",platform_path[active_platform]);
     snprintf(last_name,sizeof last_name,"%s",name);
     last_now=last_total=0;
     last_rate=0;
@@ -133,7 +139,7 @@ static void download(const char *url, const char *name) {
         ui_note("URL o nombre invalido.");
         return;
     }
-    snprintf(dest, sizeof dest, "sdmc:/switchrom/%s", name);
+    snprintf(dest, sizeof dest, "%s/%s", platform_path[active_platform], name);
     if (!destination_available(dest)) return;
 
     int fd = mkstemp(part);
@@ -210,6 +216,7 @@ finish:
     else if (destination_available(dest)) {
         if (rename(part, dest) == 0) {
             if(last_total<=0)last_total=last_now;
+            last_success=1;
             ui_note("Descarga completada.");
             return;
         }
@@ -223,27 +230,120 @@ finish:
 
 static char last_status[256];
 static char names[128][240],urls[128][2048],query[160];
-static int total_entries,shown,visible[128],cat,selected;
+static int total_entries,local_total,shown,visible[128],platform[128],cat,selected;
 static int load_bad;
-static void read_catalog(void) {
+static void add_catalog_line(char *linebuf){
+    if(total_entries>=128||*linebuf=='#')return;
+    char *v=strchr(linebuf,'\t');
+    if(!v)return;
+    *v++=0;v[strcspn(v,"\r\n")]=0;
+    char *target=strchr(v,'\t');
+    int plat=0;
+    if(target){
+        *target++=0;
+        if(!strcasecmp(target,"switch1")||!strcasecmp(target,"switch 1"))plat=1;
+        else if(!strcasecmp(target,"switch2")||!strcasecmp(target,"switch 2"))plat=2;
+    }
+    if(strlen(v)>=sizeof urls[0]||!safe_name(linebuf)||!supported_url(v))return;
+    for(int i=0;i<total_entries;i++)
+        if(platform[i]==plat&&!strcmp(names[i],linebuf)&&!strcmp(urls[i],v))return;
+    strcpy(names[total_entries],linebuf);strcpy(urls[total_entries],v);platform[total_entries++]=plat;
+}
+static void read_catalog(void){
     total_entries=0;
     FILE *f=fopen("sdmc:/switch/NovaShop/catalog.tsv","r");
     load_bad=!f;
-    if(!f)return;
-    char linebuf[2400];
-    while(total_entries<128&&fgets(linebuf,sizeof linebuf,f)){
-        // Don't load a record cut in the middle of a line.
-        if(!strchr(linebuf,'\n')&&!feof(f)){
+    if(f){
+        char row[2400];
+        while(total_entries<128&&fgets(row,sizeof row,f)){
+            if(!strchr(row,'\n')&&!feof(f)){
+                int c;while((c=fgetc(f))!=EOF&&c!='\n'){}
+                continue;
+            }
+            add_catalog_line(row);
+        }
+        fclose(f);
+    }
+    local_total=total_entries;
+}
+enum { INDEX_LIMIT=128*1024,MAX_SOURCES=8 };
+static char online_body[INDEX_LIMIT+1], online_status[256];
+typedef struct {size_t used;int cancel;} IndexRead;
+static size_t index_write(char *bytes,size_t size,size_t n,void *arg){
+    IndexRead *b=arg;
+    if(size&&n>(INDEX_LIMIT-b->used)/size)return 0;
+    size_t len=size*n;
+    memcpy(online_body+b->used,bytes,len);
+    b->used+=len;
+    return len;
+}
+static int index_progress(void *arg,curl_off_t total,curl_off_t now,curl_off_t u,curl_off_t v){
+    (void)total;(void)now;(void)u;(void)v;
+    IndexRead *b=arg;
+    padUpdate(&pad);
+    if(!appletMainLoop()||(padGetButtonsDown(&pad)&HidNpadButton_B)){b->cancel=1;return 1;}
+    return 0;
+}
+static int read_online(const char *url,IndexRead *b){
+    *b=(IndexRead){0};
+    CURL *c=curl_easy_init();if(!c)return 0;
+    const int https=!strncmp(url,"https://",8);
+    curl_easy_setopt(c,CURLOPT_URL,url);
+    curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,index_write);
+    curl_easy_setopt(c,CURLOPT_WRITEDATA,b);
+    curl_easy_setopt(c,CURLOPT_NOPROGRESS,0L);
+    curl_easy_setopt(c,CURLOPT_XFERINFOFUNCTION,index_progress);
+    curl_easy_setopt(c,CURLOPT_XFERINFODATA,b);
+    curl_easy_setopt(c,CURLOPT_CONNECTTIMEOUT,7L);
+    curl_easy_setopt(c,CURLOPT_TIMEOUT,15L);
+    curl_easy_setopt(c,CURLOPT_FOLLOWLOCATION,1L);
+    curl_easy_setopt(c,CURLOPT_MAXREDIRS,3L);
+    curl_easy_setopt(c,CURLOPT_FAILONERROR,1L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(c,CURLOPT_PROTOCOLS_STR,"http,https");
+    curl_easy_setopt(c,CURLOPT_REDIR_PROTOCOLS_STR,https?"https":"http,https");
+#else
+    curl_easy_setopt(c,CURLOPT_PROTOCOLS,(long)(CURLPROTO_HTTP|CURLPROTO_HTTPS));
+    curl_easy_setopt(c,CURLOPT_REDIR_PROTOCOLS,(long)(https?CURLPROTO_HTTPS:(CURLPROTO_HTTP|CURLPROTO_HTTPS)));
+#endif
+    CURLcode rc=curl_easy_perform(c);
+    long code=0;curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&code);
+    curl_easy_cleanup(c);
+    online_body[b->used]=0;
+    return rc==CURLE_OK&&code==200&&memchr(online_body,0,b->used)==NULL;
+}
+static void sync_catalogs(void){
+    FILE *f=fopen("sdmc:/switch/NovaShop/servers.tsv","r");
+    if(!f){snprintf(online_status,sizeof online_status,"Crea servers.tsv con un enlace de catálogo personal por línea.");return;}
+    char url[2048];int tried=0,ok=0,cancel=0;
+    total_entries=local_total;
+    while(tried<MAX_SOURCES&&fgets(url,sizeof url,f)&&total_entries<128){
+        if(!strchr(url,'\n')&&!feof(f)){
             int c;while((c=fgetc(f))!=EOF&&c!='\n'){}
             continue;
         }
-        char *v=strchr(linebuf,'\t');
-        if(!v)continue;
-        *v++=0;v[strcspn(v,"\r\n")]=0;
-        if(strlen(v)>=sizeof urls[0]||!safe_name(linebuf)||!supported_url(v))continue;
-        strcpy(names[total_entries],linebuf);strcpy(urls[total_entries],v);++total_entries;
+        url[strcspn(url,"\r\n")]=0;
+        if(!supported_url(url))continue;
+        ++tried;
+        ui_transfer("Catálogo online","Consultando tus fuentes · B para cancelar",0,0,0,1);
+        IndexRead b;
+        if(read_online(url,&b)){
+            char *p=online_body;
+            for(;;){
+                char *end=strchr(p,'\n');
+                if(end)*end=0;
+                add_catalog_line(p);
+                if(!end||total_entries>=128)break;
+                p=end+1;
+            }
+            ++ok;
+        }
+        if(b.cancel){cancel=1;break;}
     }
     fclose(f);
+    if(cancel)snprintf(online_status,sizeof online_status,"Consulta cancelada.");
+    else if(!tried)snprintf(online_status,sizeof online_status,"No hay catálogos HTTP/HTTPS válidos en servers.tsv.");
+    else snprintf(online_status,sizeof online_status,"%d archivos online · %d de %d servidores consultados",total_entries-local_total,ok,tried);
 }
 static int contains(const char *s,const char *needle){
     size_t n=strlen(needle);
@@ -251,6 +351,7 @@ static int contains(const char *s,const char *needle){
     for(;*s;s++)if(!strncasecmp(s,needle,n))return 1;
     return 0;
 }
+#include "archives.h"
 static void filter(void){
     shown=0;selected=0;
     for(int i=0;i<total_entries;i++)
@@ -259,12 +360,41 @@ static void filter(void){
 static void remember_result(void){
     snprintf(last_status,sizeof last_status,"%s",ui_message);
 }
+static int choose_platform(void){
+    const char *h[]={"Switch 1","Switch 2"};
+    const char *d[]={"Guardar en switchrom/Switch 1/","Guardar en switchrom/Switch 2/"};
+#ifdef __SWITCH2__
+    int sel=1;
+#else
+    int sel=0;
+#endif
+    int dirty=1;
+    while(appletMainLoop()){
+        if(dirty){ui_info(3,"Elige la carpeta de destino",h,d,2,sel,"A  Confirmar     B  Cancelar");dirty=0;}
+        padUpdate(&pad);u64 b=padGetButtonsDown(&pad);
+        if(b&HidNpadButton_B)return 0;
+        if(b&HidNpadButton_A)return sel+1;
+        if(b&(HidNpadButton_Up|HidNpadButton_Down)){sel=1-sel;dirty=1;}
+        svcSleepThread(16000000);
+    }
+    return 0;
+}
+static int start_download(const char *url,const char *name,int plat){
+    if(!plat)plat=choose_platform();
+    if(!plat)return 0;
+    active_platform=plat;
+    download(url,name);
+    remember_result();
+    if(last_success&&archive_name(name)){
+        archive_menu(platform_path[plat],name);
+        remember_result();
+    }
+    return 1;
+}
 static int direct(void){
     char url[2048]={0},name[240]={0};
     if(!keyboard(url,sizeof url,"Enlace directo HTTP o HTTPS")||!keyboard(name,sizeof name,"Nombre del archivo"))return 0;
-    download(url,name);
-    remember_result();
-    return 1;
+    return start_download(url,name,0);
 }
 #define SD_ROOT "sdmc:/switchrom"
 static char folder[440]=SD_ROOT, sd_names[128][240], sd_details[128][80];
@@ -314,8 +444,8 @@ static void settings(void){
     ui_info(5,"Pantalla, almacenamiento y configuración actual",heads,detail,5,-1,"L / R  Sección     B  Inicio");
 }
 static void servers(int index){
-    const char *heads[]={"URL directa · HTTP / HTTPS","Catálogo local de enlaces","Google Drive"};
-    const char *detail[]={"Pega el enlace de un archivo de tu servidor o NAS.","Archivo de configuración: sdmc:/switch/NovaShop/catalog.tsv","Integración pendiente · no disponible en esta versión."};
+    const char *heads[]={"URL directa · HTTP / HTTPS","Buscar en catálogos online","Google Drive"};
+    const char *detail[]={"Pega el enlace de un archivo de tu servidor o NAS.","Fuentes de confianza en sdmc:/switch/NovaShop/servers.tsv","Integración pendiente · no disponible en esta versión."};
     ui_info(2,"Fuentes personales",heads,detail,3,index,"L / R  Sección     A  Abrir fuente     B  Inicio");
 }
 static int startup_error(const char *msg){
@@ -353,6 +483,8 @@ int main(void) {
         return startup_error("No se pudo iniciar el descargador.");
     }
     if(mkdir(SD_ROOT,0777)!=0&&errno!=EEXIST)ui_note("No se pudo crear la carpeta: %s",strerror(errno));
+    if(mkdir(platform_path[1],0777)!=0&&errno!=EEXIST)ui_note("No se pudo crear Switch 1.");
+    if(mkdir(platform_path[2],0777)!=0&&errno!=EEXIST)ui_note("No se pudo crear Switch 2.");
     read_catalog();filter();
     int dirty=1,tab=0,home_sel=0,server_sel=0,back=0;
     while(appletMainLoop()){
@@ -360,12 +492,12 @@ int main(void) {
             switch(tab){
             case 0:ui_home(home_sel,last_status);break;
             case 1:
-                if(!shown)ui_note(load_bad?"No se encontró catalog.tsv.":"");
+                if(!shown)ui_note(*online_status?online_status:load_bad?"Falta catalog.tsv. Usa ZR para consultar tus fuentes online.":"");
                 ui_catalog(names,visible,shown,selected,cat,query);break;
             case 2:servers(server_sel);break;
             case 3:ui_transfer(last_name,*last_status?last_status:"Tu próxima descarga aparecerá aquí.",last_now,last_total,last_rate,0);break;
             case 4:
-                if(sd_count)ui_info(4,folder,sd_titles,sd_sub,sd_count,sd_selected,"L / R  Sección     A  Abrir carpeta     B  Subir");
+                if(sd_count)ui_info(4,folder,sd_titles,sd_sub,sd_count,sd_selected,"L / R  Sección     A  Abrir     B  Subir");
                 else{
                     const char *heads[]={"Carpeta vacía o no disponible"};
                     const char *desc[]={"Los archivos descargados aparecerán aquí."};
@@ -382,7 +514,7 @@ int main(void) {
         if(b&(HidNpadButton_L|HidNpadButton_R)){
             tab=(tab+(b&HidNpadButton_L?N_TABS-1:1))%N_TABS;
             if(tab==4)list_sd();
-            if(tab==1){read_catalog();filter();}
+            if(tab==1)filter();
             back=0;dirty=1;
         }else if(b&HidNpadButton_B){
             if(tab==4&&strlen(folder)>sizeof SD_ROOT-1)sd_parent();
@@ -392,7 +524,7 @@ int main(void) {
             if(b&HidNpadButton_Left){home_sel=(home_sel+CAT_COUNT-1)%CAT_COUNT;dirty=1;}
             if(b&HidNpadButton_Right){home_sel=(home_sel+1)%CAT_COUNT;dirty=1;}
             if(b&(HidNpadButton_Up|HidNpadButton_Down)){home_sel=(home_sel+3)%CAT_COUNT;dirty=1;}
-            if(b&HidNpadButton_A){cat=home_sel;*query=0;read_catalog();filter();tab=1;dirty=1;}
+            if(b&HidNpadButton_A){cat=home_sel;*query=0;filter();tab=1;dirty=1;}
             else if(b&HidNpadButton_X){if(direct()){back=0;tab=3;}dirty=1;}
             else if(b&HidNpadButton_Y){back=0;tab=3;dirty=1;}
         }else if(tab==1){
@@ -401,24 +533,38 @@ int main(void) {
             if(shown&&(b&HidNpadButton_Up)){selected=selected>=4?selected-4:selected;dirty=1;}
             if(shown&&(b&HidNpadButton_Down)){if(selected+4<shown)selected+=4;dirty=1;}
             if(b&HidNpadButton_Y){cat=(cat+1)%CAT_COUNT;filter();dirty=1;}
+            if(b&HidNpadButton_ZR){sync_catalogs();filter();dirty=1;}
             if(b&HidNpadButton_X){
                 char q[sizeof query]={0};
                 if(keyboard(q,sizeof q,"Buscar por nombre (vacío para limpiar)")){strcpy(query,q);filter();}
                 dirty=1;
             }
             if(shown&&(b&HidNpadButton_A)){
-                int i=visible[selected];download(urls[i],names[i]);remember_result();
-                back=1;tab=3;dirty=1;
+                int i=visible[selected];
+                if(start_download(urls[i],names[i],platform[i])){back=1;tab=3;}
+                dirty=1;
             }
         }else if(tab==2){
             if(b&HidNpadButton_Up){server_sel=(server_sel+2)%3;dirty=1;}
             if(b&HidNpadButton_Down){server_sel=(server_sel+1)%3;dirty=1;}
             if((b&HidNpadButton_A)&&server_sel==0){if(direct()){back=2;tab=3;}dirty=1;}
-            else if((b&HidNpadButton_A)&&server_sel==1){read_catalog();filter();tab=1;dirty=1;}
+            else if((b&HidNpadButton_A)&&server_sel==1){sync_catalogs();filter();tab=1;dirty=1;}
         }else if(tab==4){
             if(sd_count&&(b&HidNpadButton_Up)){sd_selected=(sd_selected+sd_count-1)%sd_count;dirty=1;}
             if(sd_count&&(b&HidNpadButton_Down)){sd_selected=(sd_selected+1)%sd_count;dirty=1;}
-            if(b&HidNpadButton_A){sd_open();dirty=1;}
+            if((b&HidNpadButton_A)&&sd_count){
+                if(isdir[sd_selected])sd_open();
+                else if(archive_name(sd_names[sd_selected])){
+                    archive_menu(folder,sd_names[sd_selected]);list_sd();
+                }else{
+                    ui_transfer(sd_names[sd_selected],"Archivo encontrado · no se ejecuta desde NovaShop",0,0,0,0);
+                    while(appletMainLoop()){
+                        padUpdate(&pad);if(padGetButtonsDown(&pad)&HidNpadButton_B)break;
+                        svcSleepThread(16000000);
+                    }
+                }
+                dirty=1;
+            }
         }
         svcSleepThread(16000000);
     }

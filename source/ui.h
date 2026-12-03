@@ -14,6 +14,7 @@ static int ui_live;
 static uint32_t *px;
 static unsigned pitch;
 static char ui_message[256];
+static char ui_destination[120]="sdmc:/switchrom/";
 static uint8_t atlas[GLYPH_W*GLYPH_H*GLYPH_N];
 static const uint32_t fg=0xf0f2fb, muted=0x9ca4bf, line=0x282e49, panel=0x161b30, hi=0x301f59, accent=0xbb8bff;
 
@@ -175,7 +176,7 @@ static void ui_home(int sel,const char *status){
     if(!ui_begin(0,"Tu biblioteca","Organiza y descarga desde tus fuentes personales."))return;
     fill(266,137,978,160,0x25294e,0x291a4b);
     for(int i=0;i<9;i++)box(1120+i*12,163+i*8,3,56,0x5f49a2);
-    text(289,150,15,680,"NOVASHOP  /  EDICIÓN 0.6",0xd6bdff);
+    text(289,150,15,680,"NOVASHOP  /  EDICIÓN 0.7",0xd6bdff);
     text(287,180,39,886,"Tus archivos en un solo lugar",fg);
     text(290,240,19,870,status&&*status?status:"Abre el catálogo o descarga un enlace directo.",0xd3cce7);
     for(int i=0;i<CAT_COUNT;i++){
@@ -198,7 +199,16 @@ static int cover(const char *name,int x,int y,int w,int h){
     if(strchr(name,'/')||strchr(name,'\\')||strchr(name,':')||name[0]=='.')return 0;
     char path[300];int n=snprintf(path,sizeof path,"sdmc:/switch/NovaShop/covers/%s.bmp",name);
     if(n<0||(size_t)n>=sizeof path)return 0;
-    FILE *f=fopen(path,"rb");if(!f)return 0;
+    FILE *f=fopen(path,"rb");
+    if(!f){
+        const char *suffix=strrchr(name,'.');
+        if(suffix&&(!strcasecmp(suffix,".rar")||!strcasecmp(suffix,".zip"))){
+            int prefix=(int)(suffix-name);
+            snprintf(path,sizeof path,"sdmc:/switch/NovaShop/covers/%.*s.bmp",prefix,name);
+            f=fopen(path,"rb");
+        }
+    }
+    if(!f)return 0;
     uint8_t hdr[54],row[3072];
     int ok=fread(hdr,1,sizeof hdr,f)==sizeof hdr;
     if(!ok||hdr[0]!='B'||hdr[1]!='M'||le32(hdr+14)<40||le16(hdr+26)!=1||le16(hdr+28)!=24||le32(hdr+30)!=0){fclose(f);return 0;}
@@ -254,7 +264,7 @@ static void ui_catalog(char names[][240],const int *items,int count,int sel,int 
         text(288,157,24,912,"No hay archivos para mostrar",fg);
         text(288,208,17,916,ui_message[0]?ui_message:"Cambia de categoría o borra la búsqueda.",muted);
     }
-    ui_foot("L / R  Sección     A  Descargar     X  Buscar     Y  Categoría     B  Inicio");
+    ui_foot("L / R  Sección     A  Descargar     X  Buscar     Y  Categoría     ZR  Online     B  Inicio");
 }
 static void ui_transfer(const char *name,const char *status,curl_off_t now,curl_off_t total,double rate,int active){
     if(!ui_begin(3,"Descargas",active?"Transferencia activa":"Última transferencia de esta sesión"))return;
@@ -279,12 +289,12 @@ static void ui_transfer(const char *name,const char *status,curl_off_t now,curl_
     if(p>0)box(547,289,(int)(658*p),11,accent);
     text(547,307,19,653,size,fg);
     const char *labels[]={"Velocidad media","Tiempo restante","Destino"};
-    const char *values[]={v,eta,"sdmc:/switchrom/"};
+    const char *values[]={v,eta,ui_destination};
     for(int i=0;i<3;i++){
         int x=547+i*220;
         frame(x,369,212,108,0x1b2138,line);
         text(x+12,382,15,184,labels[i],muted);
-        text(x+12,422,19,190,values[i],fg);
+        text(x+12,422,i==2?12:19,190,values[i],fg);
     }
     text(289,514,16,891,active?"Puedes cancelar; no se guarda un archivo incompleto.":"El historial se reinicia al cerrar NovaShop.",muted);
     ui_foot(active?"B  Cancelar transferencia":"L / R  Sección     B  Inicio");

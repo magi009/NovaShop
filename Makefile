@@ -20,12 +20,12 @@ OBJ := build/$(PLATFORM)/main.o
 CPPFLAGS += -D__SWITCH__ -I$(LIBNX)/include -I$(PORTLIBS)/include
 CFLAGS += $(ARCH) -O2 -Wall -ffunction-sections -fdata-sections
 LDFLAGS += -specs=$(LIBNX)/switch.specs $(ARCH) -Wl,--gc-sections
-LIBS := $(shell PKG_CONFIG_LIBDIR=$(PORTLIBS)/lib/pkgconfig pkg-config --static --libs libcurl) -lz -lnx
+LIBS := $(shell PKG_CONFIG_LIBDIR=$(PORTLIBS)/lib/pkgconfig pkg-config --static --libs libcurl libarchive) -lz -lnx
 
 .PHONY: all clean
 all: $(TARGET).nro
 
-$(OBJ): source/main.c source/ui.h source/font.h Makefile
+$(OBJ): source/main.c source/ui.h source/font.h source/archives.h Makefile
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
