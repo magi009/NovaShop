@@ -124,7 +124,7 @@ index 98bff1a..025ef2f 100644
      return 0;
  }
 
-@@ -619,13 +637,14 @@ static int announce_http(const char *tracker, const char *hash_enc,
+@@ -619,13 +637,15 @@ static int announce_http(const char *tracker, const char *hash_enc,
      curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_cancel_cb);
      curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancel);
      curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -139,7 +139,8 @@ index 98bff1a..025ef2f 100644
 +    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
 +    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
 +#ifdef NOVASHOP_CONSOLE
-+    curl_easy_setopt(curl, CURLOPT_CAINFO, "romfs:/cacert.pem");
++    extern CURLcode novashop_curl_trust(CURL *);
++    if (novashop_curl_trust(curl) != CURLE_OK) { curl_easy_cleanup(curl); return -1; }
 +#endif
 +    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
 +    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);

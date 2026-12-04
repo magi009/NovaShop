@@ -52,5 +52,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: NovaShop-${{ matrix.platform }}
-          path: NovaShop_${{ matrix.platform }}.nro
+          path: |
+            NovaShop_${{ matrix.platform }}.nro
+            .deps/torrent-player/LICENSE
+          include-hidden-files: true
           if-no-files-found: error

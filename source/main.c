@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <sys/statvfs.h>
 #include "ui.h"
+#include "console_tls.h"
 static PadState pad;
 typedef struct {const char *name; time_t start; time_t last_draw; int cancelled; uint64_t base;} DownloadView;
 typedef struct { uint64_t size; int has_size,has_hash,conflict; unsigned char sha[32]; } DownloadExpected;
@@ -384,7 +385,8 @@ static void download_attempt(const char *url,const char *name,const DownloadExpe
     SETOPT(CURLOPT_XFERINFOFUNCTION, progress);
     SETOPT(CURLOPT_XFERINFODATA, &view);
 #ifdef NOVASHOP_CONSOLE
-    SETOPT(CURLOPT_CAINFO,"romfs:/cacert.pem");
+    rc=novashop_curl_trust(curl);
+    if(rc!=CURLE_OK)goto finish;
 #endif
     SETOPT(CURLOPT_SSL_VERIFYPEER, 1L);
     SETOPT(CURLOPT_SSL_VERIFYHOST, 2L);
@@ -659,7 +661,8 @@ static int read_online(const char *url,IndexRead *b){
     curl_easy_setopt(c,CURLOPT_REDIR_PROTOCOLS,(long)(https?CURLPROTO_HTTPS:(CURLPROTO_HTTP|CURLPROTO_HTTPS)));
 #endif
 #ifdef NOVASHOP_CONSOLE
-    curl_easy_setopt(c,CURLOPT_CAINFO,"romfs:/cacert.pem");
+    b->error=novashop_curl_trust(c);
+    if(b->error!=CURLE_OK){curl_easy_cleanup(c);return 0;}
 #endif
     b->error=curl_easy_perform(c);
     curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&b->code);
@@ -964,7 +967,9 @@ static void servers(int index){
     ui_info(2,"Fuentes personales",heads,detail,4,index,"L / R  Sección     A  Abrir fuente     B  Inicio");
 }
 static int startup_error(const char *msg){
-    ui_transfer("NovaShop",msg,0,0,0,0);
+    const char *titles[]={"Error al iniciar NovaShop"};
+    const char *details[]={msg};
+    ui_info(0,"Inicio",titles,details,1,-1,"B / +  Salir");
     while(appletMainLoop()){
         padUpdate(&pad);
         if(padGetButtonsDown(&pad)&(HidNpadButton_B|HidNpadButton_Plus))break;
@@ -993,12 +998,7 @@ int main(void) {
         ui_note("No se pudo iniciar la red (%08x)",r);
         return startup_error(ui_message);
     }
-    if(R_FAILED(romfsInit())){
-        socketExit();
-        return startup_error("No se pudo abrir el almacén de certificados.");
-    }
     if(curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK){
-        romfsExit();
         socketExit();
         return startup_error("No se pudo iniciar el descargador.");
     }
@@ -1115,7 +1115,6 @@ int main(void) {
     }
     for(int i=0;i<index_count;i++)free(indexes[i].body);
     curl_global_cleanup();
-    romfsExit();
     socketExit();
     framebufferClose(&ui_fb);
     return 0;

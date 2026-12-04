@@ -1,4 +1,5 @@
 #include "online.h"
+#include "console_tls.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -51,7 +52,11 @@ static int get(CURL *curl, const char *url, Response *body, char *error, size_t 
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "NovaShop/0.4");
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 #ifdef NOVASHOP_CONSOLE
-    curl_easy_setopt(curl, CURLOPT_CAINFO, "romfs:/cacert.pem");
+    CURLcode trust = novashop_curl_trust(curl);
+    if (trust != CURLE_OK) {
+        snprintf(error, error_size, "TLS: %s", curl_easy_strerror(trust));
+        return 0;
+    }
 #endif
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_response);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, body);

@@ -21,7 +21,7 @@ ENGINE_ROOT := .deps/torrent-player
 ENGINE := $(ENGINE_ROOT)/engine
 ENGINE_C := bencode torrent torrentfs peer swarm magnet udp_tracker dht dhtclient udpdiag
 ENGINE_CXX := utp utp_utils utpbridge
-OBJ := $(patsubst source/%.c,$(BUILD)/%.o,$(wildcard source/*.c)) \
+OBJ := $(BUILD)/console_certificates.o $(patsubst source/%.c,$(BUILD)/%.o,$(wildcard source/*.c)) \
        $(addprefix $(BUILD)/engine/,$(addsuffix .o,$(ENGINE_C) $(ENGINE_CXX)))
 CPPFLAGS += -D__SWITCH__ -DNOVASHOP_CONSOLE -DPOSIX -I$(LIBNX)/include -I$(PORTLIBS)/include \
             -I$(ENGINE) -I$(ENGINE_ROOT)/include
@@ -38,6 +38,10 @@ $(ENGINE_ROOT)/.ready: deps/fetch-torrent-engine.sh deps/torrent-engine.patch
 	mkdir -p .deps
 	sh deps/fetch-torrent-engine.sh "$(ENGINE_ROOT)"
 
+$(BUILD)/console_certificates.o: source/console_certificates.S $(ENGINE_ROOT)/.ready Makefile
+	mkdir -p $(@D)
+	$(CC) $(ARCH) -c $< -o $@
+
 $(BUILD)/%.o: source/%.c $(ENGINE_ROOT)/.ready Makefile
 	mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
@@ -53,11 +57,8 @@ $(addprefix $(BUILD)/engine/,$(addsuffix .o,$(ENGINE_CXX))): $(BUILD)/engine/%.o
 $(TARGET).elf: $(OBJ)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(OVERLAY_LIBPATHS) -L$(LIBNX)/lib -L$(PORTLIBS)/lib $(LIBS)
 
-$(TARGET).nro: $(TARGET).elf $(ENGINE_ROOT)/.ready
-	mkdir -p $(BUILD)/romfs
-	cp $(ENGINE_ROOT)/assets/cacert.pem $(BUILD)/romfs/cacert.pem
-	cp $(ENGINE_ROOT)/LICENSE $(BUILD)/romfs/torrent-engine-license.txt
-	elf2nro $< $@ --romfsdir=$(BUILD)/romfs
+$(TARGET).nro: $(TARGET).elf
+	elf2nro $< $@
 
 clean:
 	rm -rf build/S1 build/S2
