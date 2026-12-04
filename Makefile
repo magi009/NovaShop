@@ -25,7 +25,7 @@ LIBS := $(shell PKG_CONFIG_LIBDIR=$(PORTLIBS)/lib/pkgconfig pkg-config --static 
 .PHONY: all clean
 all: $(TARGET).nro
 
-$(OBJ): source/main.c source/ui.h source/font.h source/archives.h Makefile
+$(OBJ): source/main.c source/ui.h source/font.h source/archives.h source/resume.h Makefile
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 

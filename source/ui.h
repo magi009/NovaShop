@@ -11,6 +11,7 @@ enum { FW=1280,FH=720 };
 #endif
 static Framebuffer ui_fb;
 static int ui_live;
+static int ui_retry_download;
 static uint32_t *px;
 static unsigned pitch;
 static char ui_message[256];
@@ -176,7 +177,7 @@ static void ui_home(int sel,const char *status){
     if(!ui_begin(0,"Tu biblioteca","Organiza y descarga desde tus fuentes personales."))return;
     fill(266,137,978,160,0x25294e,0x291a4b);
     for(int i=0;i<9;i++)box(1120+i*12,163+i*8,3,56,0x5f49a2);
-    text(289,150,15,680,"NOVASHOP  /  EDICIÓN 0.8",0xd6bdff);
+    text(289,150,15,680,"NOVASHOP  /  EDICIÓN 0.9",0xd6bdff);
     text(287,180,39,886,"Tus archivos en un solo lugar",fg);
     text(290,240,19,870,status&&*status?status:"Homebrew público y archivo de prueba listos, sin configurar fuentes.",0xd3cce7);
     for(int i=0;i<CAT_COUNT;i++){
@@ -303,8 +304,8 @@ static void ui_transfer(const char *name,const char *status,curl_off_t now,curl_
         text(x+12,382,15,184,labels[i],muted);
         text(x+12,422,i==2?12:19,190,values[i],fg);
     }
-    text(289,514,16,891,active?"Puedes cancelar; no se guarda un archivo incompleto.":"El historial se reinicia al cerrar NovaShop.",muted);
-    ui_foot(active?"B  Cancelar transferencia":"L / R  Sección     B  Inicio");
+    text(289,514,16,891,active?"El avance verificable de una descarga puede quedar guardado.":"Vuelve a seleccionar el mismo archivo para continuar una descarga pausada.",muted);
+    ui_foot(active?"B  Detener":ui_retry_download?"Y  Reintentar / reanudar     L / R  Sección     B  Atrás":"L / R  Sección     B  Atrás");
 }
 static void ui_info(int tab,const char *subtitle,const char *const *title,const char *const *detail,int count,int sel,const char *help){
     if(!ui_begin(tab,tabs[tab],subtitle))return;

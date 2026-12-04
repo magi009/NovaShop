@@ -14,15 +14,20 @@
 #include <sys/statvfs.h>
 #include "ui.h"
 static PadState pad;
-typedef struct {const char *name; time_t start; time_t last_draw; int cancelled;} DownloadView;
+typedef struct {const char *name; time_t start; time_t last_draw; int cancelled; uint64_t base;} DownloadView;
 typedef struct { uint64_t size; int has_size,has_hash; unsigned char sha[32]; } DownloadExpected;
-enum { STOP_NONE,STOP_SPACE,STOP_LENGTH,STOP_HEADER };
+enum { STOP_NONE,STOP_SPACE,STOP_LENGTH,STOP_HEADER,STOP_RESTART };
 typedef struct {
     FILE *stream;
     char prefix[512];
     size_t prefix_len;
     int write_error, stopped, has_free, has_length, response, encoded;
-    uint64_t accepted, free_bytes, length;
+    uint64_t accepted, free_bytes, length, base, wire_length;
+    uint64_t range_first, range_end, range_total;
+    int has_wire_length, has_range, body_ok;
+    char etag[256];
+    const char *if_range, *prior_url;
+    CURL *curl;
     const DownloadExpected *expected;
     Sha256Context hash;
 } DownloadFile;
@@ -63,10 +68,29 @@ static int download_space(const char *mount,uint64_t *bytes){
     return 1;
 }
 static int permitted_bytes(DownloadFile *f,uint64_t total){
-    if(f->has_free&&total>f->free_bytes){f->stopped=STOP_SPACE;return 0;}
+    if(f->has_free&&total-f->base>f->free_bytes){f->stopped=STOP_SPACE;return 0;}
     if(f->expected&&f->expected->has_size&&total>f->expected->size){f->stopped=STOP_LENGTH;return 0;}
     if(f->has_length&&total>f->length){f->stopped=STOP_LENGTH;return 0;}
     return 1;
+}
+static int strong_etag(const char *p,size_t n){
+    if(n<2||n>=256||p[0]!='"'||p[n-1]!='"')return 0;
+    for(size_t i=1;i+1<n;i++)if((unsigned char)p[i]<0x21||
+        (unsigned char)p[i]>0x7e||p[i]=='"')return 0;
+    return 1;
+}
+static int parse_range(const char *p,size_t n,DownloadFile *f){
+    while(n&&(*p==' '||*p=='\t')){++p;--n;}
+    if(n<6||strncasecmp(p,"bytes ",6))return 0;
+    p+=6;n-=6;
+    const char *dash=memchr(p,'-',n),*end=p+n;
+    if(!dash)return 0;
+    const char *slash=memchr(dash+1,'/',end-(dash+1));
+    if(!slash)return 0;
+    return parse_size(p,dash-p,&f->range_first)&&
+           parse_size(dash+1,slash-(dash+1),&f->range_end)&&
+           parse_size(slash+1,end-(slash+1),&f->range_total)&&
+           f->range_first<=f->range_end&&f->range_end<f->range_total;
 }
 static size_t response_header(char *p,size_t unit,size_t count,void *arg){
     DownloadFile *f=arg;
@@ -74,29 +98,56 @@ static size_t response_header(char *p,size_t unit,size_t count,void *arg){
     size_t n=unit*count;
     if(n>=9&&!memcmp(p,"HTTP/",5)){
         const char *space=memchr(p,' ',n);
-        f->response=0;f->has_length=0;f->encoded=0;
+        f->response=0;f->has_length=0;f->encoded=0;f->has_wire_length=0;
+        f->has_range=0;f->body_ok=0;*f->etag=0;
         if(space&&p+n-space>=4&&space[1]>='0'&&space[1]<='9'&&space[2]>='0'&&space[2]<='9'&&space[3]>='0'&&space[3]<='9')
             f->response=(space[1]-'0')*100+(space[2]-'0')*10+space[3]-'0';
         return n;
     }
-    if(f->response!=200)return n;
+    if(f->response!=200&&f->response!=206)return n;
+    /* Ignore trailing fields after the response headers. */
+    if(f->body_ok)return n;
     if(n>15&&!strncasecmp(p,"Content-Length:",15)){
         uint64_t len;
-        if(!parse_size(p+15,n-15,&len)||(f->has_length&&f->length!=len)){
+        if(!parse_size(p+15,n-15,&len)||(f->has_wire_length&&f->wire_length!=len)){
             f->stopped=STOP_HEADER;return 0;
         }
-        f->length=len; f->has_length=1;
+        f->wire_length=len;f->has_wire_length=1;
     }else if(n>18&&!strncasecmp(p,"Transfer-Encoding:",18)){
-        // The transfer framing, not Content-Length, governs chunked responses.
         f->encoded=1;
+    }else if(n>14&&!strncasecmp(p,"Content-Range:",14)){
+        if(f->has_range||!parse_range(p+14,n-14,f)){
+            f->stopped=f->base?STOP_RESTART:STOP_HEADER;return 0;
+        }
+        f->has_range=1;
+    }else if(n>5&&!strncasecmp(p,"ETag:",5)){
+        const char *v=p+5,*e=p+n;
+        while(v<e&&(*v==' '||*v=='\t'))++v;
+        while(v<e&&(e[-1]==' '||e[-1]=='\t'||e[-1]=='\r'||e[-1]=='\n'))--e;
+        if(strong_etag(v,e-v)){memcpy(f->etag,v,e-v);f->etag[e-v]=0;}
     }else if((n==2&&p[0]=='\r'&&p[1]=='\n')||(n==1&&p[0]=='\n')){
-        if(f->encoded)f->has_length=0;
+        if(f->base){
+            char *effective=NULL;
+            curl_easy_getinfo(f->curl,CURLINFO_EFFECTIVE_URL,&effective);
+            if(f->response!=206||!f->has_range||f->range_first!=f->base||
+               f->range_end!=f->range_total-1||
+               (!f->encoded&&f->has_wire_length&&f->wire_length!=f->range_total-f->base)||
+               (f->prior_url&&(!effective||strcmp(effective,f->prior_url)))||
+               (f->if_range&&*f->etag&&strcmp(f->if_range,f->etag))){
+                f->stopped=STOP_RESTART;return 0;
+            }
+            f->length=f->range_total;f->has_length=1;
+        }else{
+            if(f->response!=200||f->has_range){f->stopped=STOP_HEADER;return 0;}
+            if(!f->encoded&&f->has_wire_length){f->length=f->wire_length;f->has_length=1;}
+        }
         if(f->has_length){
             if(f->expected&&f->expected->has_size&&f->length!=f->expected->size){
-                f->stopped=STOP_LENGTH;return 0;
+                f->stopped=f->base?STOP_RESTART:STOP_LENGTH;return 0;
             }
             if(!permitted_bytes(f,f->length))return 0;
         }
+        f->body_ok=1;
     }
     return n;
 }
@@ -115,20 +166,23 @@ static int progress(void *p, curl_off_t total, curl_off_t now, curl_off_t u, cur
         d->cancelled=1;
         return 1;
     }
-    last_now=now;
-    last_total=total;
+    if(now<0||total<0||(uint64_t)now>(uint64_t)INT64_MAX-d->base||
+       (uint64_t)total>(uint64_t)INT64_MAX-d->base)return 1;
+    last_now=(curl_off_t)d->base+now;
+    last_total=total?(curl_off_t)d->base+total:0;
     time_t t=time(NULL);
     if(t==d->last_draw)return 0;
     d->last_draw=t;
     double elapsed=difftime(t,d->start);
     last_rate=elapsed>0?(double)now/elapsed:0;
-    ui_transfer(d->name,now?"DESCARGANDO":"CONECTANDO AL SERVIDOR",now,total,last_rate,1);
+    ui_transfer(d->name,d->base?"REANUDANDO":now?"DESCARGANDO":"CONECTANDO AL SERVIDOR",last_now,last_total,last_rate,1);
     return 0;
 }
 static size_t writer(char *ptr, size_t size, size_t count, void *userdata) {
     DownloadFile *file = userdata;
     if (size && count > SIZE_MAX / size) return 0;
     size_t bytes = size * count;
+    if(!file->body_ok)return bytes;
     if(bytes>(uint64_t)INT64_MAX-file->accepted){file->stopped=STOP_LENGTH;return 0;}
     if(!permitted_bytes(file,file->accepted+bytes))return 0;
     size_t copied = sizeof file->prefix - file->prefix_len;
@@ -215,52 +269,57 @@ static int destination_available(const char *dest) {
 }
 
 static int keyboard(char *out,size_t size,const char *header){SwkbdConfig k;Result r=swkbdCreate(&k,0);if(R_FAILED(r))return 0;swkbdConfigMakePresetDefault(&k);swkbdConfigSetHeaderText(&k,header);r=swkbdShow(&k,out,size);swkbdClose(&k);return R_SUCCEEDED(r);}
-static void download(const char *url,const char *name,const DownloadExpected *expected) {
-    char dest[512];
-    char part[128];
+#include "resume.h"
+
+static void download_attempt(const char *url,const char *name,const DownloadExpected *expected,int allow_resume){
+    char dest[512],part[128],range[32],if_range[280];
     snprintf(part,sizeof part,"%s/.novashop-XXXXXX",platform_path[active_platform]);
     last_success=0;
     snprintf(ui_destination,sizeof ui_destination,"%s/",platform_path[active_platform]);
     snprintf(last_name,sizeof last_name,"%s",name);
     last_now=last_total=0;
     last_rate=0;
-    if (!safe_name(name) || !supported_url(url)) {
-        ui_note("URL o nombre invalido.");
-        return;
-    }
-    snprintf(dest, sizeof dest, "%s/%s", platform_path[active_platform], name);
-    if (!destination_available(dest)) return;
+    if(!safe_name(name)||!supported_url(url)){ui_note("URL o nombre inválido.");return;}
+    snprintf(dest,sizeof dest,"%s/%s",platform_path[active_platform],name);
+    if(!destination_available(dest))return;
 
-    DownloadFile file={.expected=expected};
+    Partial partial={0};
+    partial_paths(&partial,platform_path[active_platform],url,name,expected);
+    int resumed=allow_resume&&partial_find(&partial,expected);
+    DownloadFile file={.expected=expected,.base=resumed?partial.bytes:0,.accepted=resumed?partial.bytes:0};
     file.has_free=download_space(platform_path[active_platform],&file.free_bytes);
-    if(expected&&expected->has_size&&file.has_free&&expected->size>file.free_bytes){
-        ui_note("No hay espacio en microSD: necesita %.2f GiB y hay %.2f GiB.",expected->size/1073741824.0,file.free_bytes/1073741824.0);
+    if(expected&&expected->has_size&&file.has_free&&expected->size-file.base>file.free_bytes){
+        ui_note("No hay espacio suficiente en microSD para los datos pendientes.");
         return;
     }
     if(expected&&expected->has_hash)sha256ContextCreate(&file.hash);
-    int fd = mkstemp(part);
-    if (fd < 0) {
-        ui_note("No se pudo crear el archivo temporal: %s", strerror(errno));
-        return;
+    FILE *f=NULL;
+    if(resumed){
+        ui_transfer(name,"COMPROBANDO DESCARGA GUARDADA",file.base,0,0,1);
+        int seed=partial_seed(&partial,&file);
+        if(seed<0){ui_note("Cancelado. Se conservó el avance guardado.");return;}
+        if(!seed){ui_note("No se pudo leer la descarga guardada.");return;}
+        f=fopen(partial.part,"ab");
+        if(!f){ui_note("No se pudo continuar: %s",strerror(errno));return;}
+    }else{
+        if(!partial_clear(&partial)){ui_note("No se pudo limpiar una descarga anterior.");return;}
+        int fd=mkstemp(part);
+        if(fd<0){ui_note("No se pudo crear el temporal: %s",strerror(errno));return;}
+        f=fdopen(fd,"wb");
+        if(!f){
+            int saved=errno;close(fd);partial_remove(part);
+            ui_note("No se pudo abrir el temporal: %s",strerror(saved));return;
+        }
     }
-    FILE *f = fdopen(fd, "wb");
-    if (!f) {
-        int saved = errno;
-        close(fd);
-        remove(part);
-        ui_note("No se pudo abrir el archivo temporal: %s", strerror(saved));
-        return;
-    }
-
-    CURL *curl = curl_easy_init();
-    if (!curl) {
+    CURL *curl=curl_easy_init();
+    if(!curl){
         fclose(f);
-        remove(part);
-        ui_note("No se pudo iniciar la descarga.");
-        return;
+        if(!resumed)partial_remove(part);
+        ui_note("No se pudo iniciar la descarga.");return;
     }
-    file.stream=f;
-    DownloadView view = {.name = name, .start = time(NULL), .last_draw = (time_t)-1};
+    file.stream=f;file.curl=curl;
+    struct curl_slist *request_headers=NULL;
+    DownloadView view={.name=name,.start=time(NULL),.last_draw=(time_t)-1,.base=file.base};
     int https = !strncmp(url, "https://", 8);
     CURLcode rc;
 #define SETOPT(option, value) do { \
@@ -273,6 +332,9 @@ static void download(const char *url,const char *name,const DownloadExpected *ex
     SETOPT(CURLOPT_HEADERFUNCTION, response_header);
     SETOPT(CURLOPT_HEADERDATA, &file);
     SETOPT(CURLOPT_FAILONERROR, 1L);
+#if LIBCURL_VERSION_NUM >= 0x073600
+    SETOPT(CURLOPT_SUPPRESS_CONNECT_HEADERS,1L);
+#endif
     SETOPT(CURLOPT_FOLLOWLOCATION, 1L);
     SETOPT(CURLOPT_MAXREDIRS, 5L);
 #if LIBCURL_VERSION_NUM >= 0x075500
@@ -290,18 +352,29 @@ static void download(const char *url,const char *name,const DownloadExpected *ex
     SETOPT(CURLOPT_XFERINFODATA, &view);
     SETOPT(CURLOPT_SSL_VERIFYPEER, 1L);
     SETOPT(CURLOPT_SSL_VERIFYHOST, 2L);
-    ui_transfer(name,"CONECTANDO AL SERVIDOR",0,0,0,1);
+    if(resumed){
+        snprintf(range,sizeof range,"%llu-",(unsigned long long)file.base);
+        SETOPT(CURLOPT_RANGE,range);
+        if(*partial.etag){
+            file.if_range=partial.etag;file.prior_url=partial.endpoint;
+            snprintf(if_range,sizeof if_range,"If-Range: %s",partial.etag);
+            request_headers=curl_slist_append(NULL,if_range);
+            if(!request_headers){rc=CURLE_OUT_OF_MEMORY;goto finish;}
+            SETOPT(CURLOPT_HTTPHEADER,request_headers);
+        }
+    }
+    ui_transfer(name,resumed?"REANUDANDO":"CONECTANDO AL SERVIDOR",file.base,0,0,1);
     rc = curl_easy_perform(curl);
 #undef SETOPT
 
 finish:
     ;
     long status = 0;
-    char *mime = NULL;
+    char *mime = NULL,*endpoint=NULL;
+    curl_easy_getinfo(curl,CURLINFO_EFFECTIVE_URL,&endpoint);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &mime);
     int unexpected_html = !html_name(name) && (html_type(mime) || html_prefix(&file));
-    curl_easy_cleanup(curl);
     int close_error = fclose(f) == 0 ? 0 : (errno ? errno : EIO);
     unsigned char calculated[32];
     int hash_bad=0;
@@ -314,42 +387,72 @@ finish:
     if(file.has_length)last_total=(curl_off_t)file.length;
     else if(expected&&expected->has_size)last_total=(curl_off_t)expected->size;
 
-    if(view.cancelled)ui_note("Descarga cancelada por el usuario.");
-    else if(file.stopped==STOP_SPACE||error==ENOSPC)ui_note("No hay espacio suficiente en la microSD.");
+    int interrupted=view.cancelled||rc==CURLE_PARTIAL_FILE||rc==CURLE_OPERATION_TIMEDOUT||
+        rc==CURLE_RECV_ERROR||rc==CURLE_SEND_ERROR||rc==CURLE_GOT_NOTHING||
+        rc==CURLE_COULDNT_CONNECT||rc==CURLE_COULDNT_RESOLVE_HOST||rc==CURLE_HTTP2
+#if LIBCURL_VERSION_NUM >= 0x073100
+        ||rc==CURLE_HTTP2_STREAM
+#endif
+        ;
+    int saved=0,restart=resumed&&(file.stopped==STOP_RESTART||status==416);
+    if(!restart&&!error&&!unexpected_html&&(interrupted||file.stopped==STOP_SPACE)){
+        if(resumed&&(file.stopped==STOP_NONE||file.stopped==STOP_SPACE)){
+            saved=1;
+        }else if(!resumed&&interrupted&&file.stopped==STOP_NONE&&file.body_ok&&
+                 file.accepted&&(!file.has_length||file.accepted<file.length)){
+            saved=partial_save(&partial,part,expected,file.etag,endpoint);
+        }
+    }
+    curl_easy_cleanup(curl);
+    curl_slist_free_all(request_headers);
+    if(restart){
+        if(!partial_clear(&partial)){ui_note("No se pudo quitar el parcial anterior.");return;}
+        ui_transfer(name,"EL SERVIDOR NO PERMITIÓ REANUDAR · REINICIANDO",0,0,0,1);
+        download_attempt(url,name,expected,0);
+        return;
+    }
+    if(view.cancelled)ui_note(saved?"Descarga pausada. Selecciona el mismo archivo para continuar.":"Descarga cancelada. No había avance verificable para guardar.");
+    else if(file.stopped==STOP_SPACE||error==ENOSPC)ui_note(saved?"Falta espacio. Se conservó el avance de la descarga.":"No hay espacio suficiente en la microSD.");
     else if(file.stopped==STOP_LENGTH)ui_note("El tamaño servido no coincide con el tamaño esperado.");
-    else if(file.stopped==STOP_HEADER)ui_note("El servidor publicó un tamaño inválido o contradictorio.");
-    else if(error==EFBIG||(error&&file.accepted>=UINT64_C(4293918720)&&file.accepted<UINT64_C(4296015872)))
-        ui_note("La microSD rechazó el tamaño. FAT32 no admite archivos de 4 GiB o más.");
+    else if(file.stopped==STOP_HEADER)ui_note("El servidor publicó un tamaño o rango inválido.");
+    else if(error==EFBIG||(error==EIO&&file.accepted>=UINT64_C(4293918720)&&file.accepted<UINT64_C(4296015872)))
+        ui_note("La microSD rechazó la escritura. Si usa FAT32, el límite es 4 GiB por archivo.");
     else if(error)ui_note("No se pudo escribir en la microSD: %s",strerror(error));
-    else if (rc != CURLE_OK)
-        ui_note("Descarga incompleta: %s (HTTP %ld)", curl_easy_strerror(rc), status);
-    else if (status != 200) ui_note("El servidor no entrego el archivo: HTTP %ld.", status);
+    else if(rc!=CURLE_OK)
+        ui_note(saved?"Avance guardado · %s. Selecciona el mismo archivo para continuar.":"Descarga incompleta: %s (HTTP %ld)",curl_easy_strerror(rc),status);
+    else if(status!=(resumed?206:200)||!file.body_ok)ui_note("El servidor no entregó el archivo: HTTP %ld.",status);
     else if(unexpected_html)ui_note("El servidor devolvió una página web, no el archivo solicitado.");
     else if((file.has_length&&file.accepted!=file.length)||(expected&&expected->has_size&&file.accepted!=expected->size))
         ui_note("El archivo recibido no coincide en tamaño. No se guardó.");
     else if(hash_bad)ui_note("El SHA-256 no coincide. No se guardó el archivo.");
-    else if(destination_available(dest)) {
-        if (rename(part, dest) == 0) {
+    else if(destination_available(dest)){
+        if(rename(resumed?partial.part:part,dest)==0){
+            if(resumed)partial_remove(partial.meta);
             if(last_total<=0)last_total=last_now;
             last_success=1;
             ui_note(expected&&expected->has_hash?"Descarga completada · SHA-256 verificado.":"Descarga completada.");
             return;
         }
-        ui_note("No se pudo guardar el archivo final: %s", strerror(errno));
+        ui_note("No se pudo guardar el archivo final: %s",strerror(errno));
     }
-    if (remove(part) != 0) {
+    if(!saved&&!(resumed?partial_clear(&partial):partial_remove(part))){
         size_t used=strlen(ui_message);
         snprintf(ui_message+used,sizeof ui_message-used," / TEMPORAL NO ELIMINADO");
     }
 }
+static void download(const char *url,const char *name,const DownloadExpected *expected){
+    download_attempt(url,name,expected,1);
+}
 
 static char last_status[256];
-enum { ENTRY_MAX=256, LOCAL_MAX=128 };
-static char names[ENTRY_MAX][240],urls[ENTRY_MAX][2048],aliases[ENTRY_MAX][240],query[160];
-static int total_entries,local_total,shown,visible[ENTRY_MAX],platform[ENTRY_MAX],cat,selected;
+enum { ENTRY_MAX=256, CATALOG_LINE_MAX=2600 };
+static char names[ENTRY_MAX][240],urls[ENTRY_MAX][2048],query[160];
+static int total_entries,shown,visible[ENTRY_MAX],platform[ENTRY_MAX],cat,selected,results_limited;
 static DownloadExpected expectations[ENTRY_MAX];
-static void add_catalog_line(char *linebuf){
-    if(total_entries>=ENTRY_MAX||*linebuf=='#')return;
+static int query_matches(const char *name,const char *alias,const char *key);
+static void add_catalog_line(char *linebuf,const char *key){
+    if(!strncmp(linebuf,"\xef\xbb\xbf",3))linebuf+=3;
+    if(*linebuf=='#')return;
     char *v=strchr(linebuf,'\t');
     if(!v)return;
     *v++=0;v[strcspn(v,"\r\n")]=0;
@@ -375,56 +478,70 @@ static void add_catalog_line(char *linebuf){
         }
     }
     if(strlen(v)>=sizeof urls[0]||!safe_name(linebuf)||!supported_url(v))return;
+    if((cat!=CAT_ALL&&cat!=kind(linebuf))||!query_matches(linebuf,title?title:"",key))return;
     for(int i=0;i<total_entries;i++)
         if(platform[i]==plat&&!strcmp(names[i],linebuf)&&!strcmp(urls[i],v))return;
+    if(total_entries>=ENTRY_MAX){results_limited=1;return;}
     strcpy(names[total_entries],linebuf);
     strcpy(urls[total_entries],v);
-    snprintf(aliases[total_entries],sizeof aliases[0],"%s",title?title:"");
     expectations[total_entries]=expected;
     platform[total_entries++]=plat;
 }
 #define NOVA_TEST_NAME "Prueba_NovaShop.txt"
-static const char *const built_in[]={
+#define NOVA_TEST_URL "https://raw.githubusercontent.com/magi009/NovaShop/a6290149595789d323c77984b2177815716f46a7/README.md"
+#define NOVA_TEST_SHA "0b7d860558664abfb1d728d2576e9cfcb1600637e83c72089cf2cf650d825cf9"
+#define NOVA_TEST_SIZE "3069"
 #ifdef __SWITCH2__
-    NOVA_TEST_NAME "\thttps://raw.githubusercontent.com/magi009/NovaShop/a6290149595789d323c77984b2177815716f46a7/README.md\tswitch2\tPrueba NovaShop conexión diagnóstico\t3069\t0b7d860558664abfb1d728d2576e9cfcb1600637e83c72089cf2cf650d825cf9",
+#define NOVA_TEST_PLATFORM 2
+#define NOVA_TEST_LABEL "switch2"
 #else
-    NOVA_TEST_NAME "\thttps://raw.githubusercontent.com/magi009/NovaShop/a6290149595789d323c77984b2177815716f46a7/README.md\tswitch1\tPrueba NovaShop conexión diagnóstico\t3069\t0b7d860558664abfb1d728d2576e9cfcb1600637e83c72089cf2cf650d825cf9",
+#define NOVA_TEST_PLATFORM 1
+#define NOVA_TEST_LABEL "switch1"
 #endif
+static const char *const built_in[]={
+    NOVA_TEST_NAME "\t" NOVA_TEST_URL "\t" NOVA_TEST_LABEL "\tPrueba NovaShop conexión diagnóstico\t" NOVA_TEST_SIZE "\t" NOVA_TEST_SHA,
     "Moonlight-Switch.nro\thttps://github.com/XITRIX/Moonlight-Switch/releases/download/v1.5.0/Moonlight-Switch.nro\tswitch1\tMoonlight transmisión streaming\t17677907\t594167a17b587d3bf828ea3477afbe71c114b4ef5d25940ea4ca831788d0af69",
     "NX-Shell.nro\thttps://github.com/joel16/NX-Shell/releases/download/4.01/NX-Shell.nro\tswitch1\tNX Shell explorador archivos\t8575621",
     "JKSV.nro\thttps://github.com/J-D-K/JKSV/releases/download/12/02/2025/JKSV.nro\tswitch1\tJKSV respaldo partidas\t10130471\ta2b7f6372a4b81f3c3194aa6f96f2824bdea853b9a8ebf8c4a008d0d865a0cbf",
     "NXMP-0.9.3.zip\thttps://github.com/proconsule/nxmp/releases/download/v0.9.3/nxmp-0.9.3.zip\tswitch1\tNXMP reproductor multimedia\t45558017\t9a1dec7af9721ca6ad9f83788f9df0721f5be35017e719f08ff5bac0839d1b3f",
 };
-static void read_catalog(void){
-    total_entries=0;
-    // These release links and the test file are available before any setup.
+static void read_catalog(const char *key){
     for(size_t i=0;i<sizeof built_in/sizeof *built_in;i++){
-        char row[2400];
+        char row[CATALOG_LINE_MAX];
         snprintf(row,sizeof row,"%s",built_in[i]);
-        add_catalog_line(row);
+        add_catalog_line(row,key);
     }
     FILE *f=fopen("sdmc:/switch/NovaShop/catalog.tsv","r");
     if(f){
-        char row[2400];
-        while(total_entries<LOCAL_MAX&&fgets(row,sizeof row,f)){
+        char row[CATALOG_LINE_MAX];
+        while(fgets(row,sizeof row,f)){
             if(!strchr(row,'\n')&&!feof(f)){
                 int c;while((c=fgetc(f))!=EOF&&c!='\n'){}
                 continue;
             }
-            add_catalog_line(row);
+            add_catalog_line(row,key);
         }
         fclose(f);
     }
-    local_total=total_entries;
 }
-enum { INDEX_LIMIT=128*1024,MAX_SOURCES=8 };
-static char online_body[INDEX_LIMIT+1], online_status[256];
-typedef struct {size_t used;int cancel,html;long code;CURLcode error;} IndexRead;
+enum { INDEX_LIMIT=1024*1024,MAX_SOURCES=8 };
+static char online_status[256],catalog_status[256];
+static struct {char *body;size_t length;} indexes[MAX_SOURCES];
+static int index_count,sources_checked;
+typedef struct {char *body;size_t used,cap;int cancel,html,too_large;long code;CURLcode error;} IndexRead;
 static size_t index_write(char *bytes,size_t size,size_t n,void *arg){
     IndexRead *b=arg;
-    if(size&&n>(INDEX_LIMIT-b->used)/size)return 0;
+    if(size&&n>(INDEX_LIMIT-b->used)/size){b->too_large=1;return 0;}
     size_t len=size*n;
-    memcpy(online_body+b->used,bytes,len);
+    size_t need=b->used+len;
+    if(need>b->cap){
+        size_t cap=b->cap?b->cap:4096;
+        while(cap<need)cap*=2;
+        char *body=realloc(b->body,cap);
+        if(!body)return 0;
+        b->body=body;b->cap=cap;
+    }
+    if(len)memcpy(b->body+b->used,bytes,len);
     b->used+=len;
     return len;
 }
@@ -437,7 +554,7 @@ static int index_progress(void *arg,curl_off_t total,curl_off_t now,curl_off_t u
 }
 static int read_online(const char *url,IndexRead *b){
     *b=(IndexRead){0};
-    CURL *c=curl_easy_init();if(!c)return 0;
+    CURL *c=curl_easy_init();if(!c){b->error=CURLE_FAILED_INIT;return 0;}
     const int https=!strncmp(url,"https://",8);
     curl_easy_setopt(c,CURLOPT_URL,url);
     curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,index_write);
@@ -463,21 +580,23 @@ static int read_online(const char *url,IndexRead *b){
     curl_easy_getinfo(c,CURLINFO_CONTENT_TYPE,&type);
     b->html=html_type(type);
     curl_easy_cleanup(c);
-    online_body[b->used]=0;
-    return b->error==CURLE_OK&&b->code==200&&!b->html&&memchr(online_body,0,b->used)==NULL;
+    return b->error==CURLE_OK&&b->code==200&&!b->html&&
+        (!b->used||memchr(b->body,0,b->used)==NULL);
 }
 static void sync_catalogs(void){
+    sources_checked=1;
     FILE *f=fopen("sdmc:/switch/NovaShop/servers.tsv","r");
     if(!f){
         snprintf(online_status,sizeof online_status,"%s",
-                 errno==ENOENT?"Buscando en el catálogo incluido. Las fuentes adicionales son opcionales.":"No se pudo abrir servers.tsv; el catálogo incluido sigue disponible.");
+                 errno==ENOENT?"Catálogo incluido · no hay fuentes adicionales.":"No se pudo abrir servers.tsv.");
         return;
     }
-    char url[2048];int tried=0,ok=0,cancel=0,pages=0,empty=0;
+    char *fresh[MAX_SOURCES]={0};
+    size_t lengths[MAX_SOURCES]={0};
+    char url[2048];int tried=0,ok=0,cancel=0,pages=0,oversize=0;
     long last_http=0;
     CURLcode last_error=CURLE_OK;
-    total_entries=local_total;
-    while(tried<MAX_SOURCES&&fgets(url,sizeof url,f)&&total_entries<ENTRY_MAX){
+    while(tried<MAX_SOURCES&&fgets(url,sizeof url,f)){
         if(!strchr(url,'\n')&&!feof(f)){
             int c;while((c=fgetc(f))!=EOF&&c!='\n'){}
             continue;
@@ -488,33 +607,32 @@ static void sync_catalogs(void){
         ui_transfer("Catálogo online","Consultando tus fuentes · B para cancelar",0,0,0,1);
         IndexRead b;
         if(read_online(url,&b)){
-            int before=total_entries;
-            char *p=online_body;
-            for(;;){
-                char *end=strchr(p,'\n');
-                if(end)*end=0;
-                add_catalog_line(p);
-                if(!end||total_entries>=ENTRY_MAX)break;
-                p=end+1;
-            }
-            if(total_entries==before)++empty;
-            ++ok;
+            fresh[ok]=b.body;lengths[ok++]=b.used;
         }else{
+            free(b.body);
             if(b.html)++pages;
+            if(b.too_large)++oversize;
             if(b.code>=400)last_http=b.code;
             if(b.error!=CURLE_OK)last_error=b.error;
         }
         if(b.cancel){cancel=1;break;}
     }
     fclose(f);
-    if(cancel)snprintf(online_status,sizeof online_status,"Consulta cancelada.");
-    else if(!tried)snprintf(online_status,sizeof online_status,"Catálogo incluido disponible. No hay fuentes adicionales válidas.");
-    else if(!ok&&last_http)snprintf(online_status,sizeof online_status,"No se pudo abrir el catálogo: HTTP %ld. Revisa el enlace o el acceso.",last_http);
+    if(cancel||(!ok&&tried)){
+        for(int i=0;i<ok;i++)free(fresh[i]);
+    }else{
+        for(int i=0;i<index_count;i++)free(indexes[i].body);
+        index_count=ok;
+        for(int i=0;i<ok;i++){indexes[i].body=fresh[i];indexes[i].length=lengths[i];}
+    }
+    if(cancel)snprintf(online_status,sizeof online_status,"Consulta cancelada · ZR para actualizar.");
+    else if(!tried)snprintf(online_status,sizeof online_status,"Catálogo incluido · no hay fuentes adicionales válidas.");
+    else if(!ok&&last_http)snprintf(online_status,sizeof online_status,"El catálogo devolvió HTTP %ld · ZR para reintentar.",last_http);
     else if(!ok&&pages)snprintf(online_status,sizeof online_status,"La fuente devolvió una página web, no un archivo TSV.");
-    else if(!ok&&last_error==CURLE_WRITE_ERROR)snprintf(online_status,sizeof online_status,"El catálogo superó el límite de 128 KiB o no se pudo leer.");
-    else if(!ok)snprintf(online_status,sizeof online_status,"No se pudo consultar la fuente: %s.",curl_easy_strerror(last_error));
-    else if(empty==ok&&total_entries==local_total)snprintf(online_status,sizeof online_status,"El catálogo no añadió entradas válidas o todas eran duplicadas.");
-    else snprintf(online_status,sizeof online_status,"%d archivos online · %d de %d fuentes consultadas",total_entries-local_total,ok,tried);
+    else if(!ok&&oversize)snprintf(online_status,sizeof online_status,"El catálogo supera el límite de 1 MiB por fuente.");
+    else if(!ok&&last_error!=CURLE_OK)snprintf(online_status,sizeof online_status,"No se pudo consultar la fuente: %s.",curl_easy_strerror(last_error));
+    else if(!ok)snprintf(online_status,sizeof online_status,"La fuente no devolvió un catálogo TSV válido.");
+    else snprintf(online_status,sizeof online_status,"%d de %d fuentes consultadas%s",ok,tried,oversize?" · alguna supera 1 MiB":"");
 }
 static int add_source(const char *url){
     static const char *const path="sdmc:/switch/NovaShop/servers.tsv";
@@ -588,10 +706,29 @@ static int query_matches(const char *name,const char *alias,const char *key){
     return 1;
 }
 static void filter(void){
-    shown=0;selected=0;
+    selected=total_entries=results_limited=0;
     char key[sizeof query];search_key(query,key,sizeof key);
-    for(int i=0;i<total_entries;i++)
-        if((cat==CAT_ALL||cat==kind(names[i]))&&query_matches(names[i],aliases[i],key))visible[shown++]=i;
+    read_catalog(key);
+    for(int i=0;i<index_count;i++){
+        const char *p=indexes[i].body;
+        size_t left=indexes[i].length;
+        while(left){
+            const char *end=memchr(p,'\n',left);
+            size_t len=end?(size_t)(end-p):left;
+            char row[CATALOG_LINE_MAX];
+            if(len<sizeof row){
+                memcpy(row,p,len);row[len]=0;
+                add_catalog_line(row,key);
+            }
+            size_t consumed=len+(end!=NULL);
+            p+=consumed;left-=consumed;
+        }
+    }
+    shown=total_entries;
+    for(int i=0;i<shown;i++)visible[i]=i;
+    snprintf(catalog_status,sizeof catalog_status,"%s%.180s",
+        results_limited?"Primeros 256 resultados · acota tu búsqueda. ":"",
+        *online_status?online_status:"Catálogo incluido · listo para buscar.");
 }
 static void remember_result(void){
     snprintf(last_status,sizeof last_status,"%s",ui_message);
@@ -615,11 +752,22 @@ static int choose_platform(void){
     }
     return 0;
 }
+static char retry_url[2048],retry_name[240];
+static DownloadExpected retry_expected;
+static int retry_platform,retry_verified;
 static int start_download(const char *url,const char *name,int plat,const DownloadExpected *expected){
     if(!plat)plat=choose_platform();
     if(!plat)return 0;
+    if(url!=retry_url){
+        snprintf(retry_url,sizeof retry_url,"%s",url);
+        snprintf(retry_name,sizeof retry_name,"%s",name);
+        retry_platform=plat;
+        retry_verified=expected!=NULL;
+        if(expected)retry_expected=*expected;
+    }
     active_platform=plat;
     download(url,name,expected);
+    ui_retry_download=!last_success;
     remember_result();
     if(last_success&&archive_name(name)){
         archive_menu(platform_path[plat],name);
@@ -674,7 +822,7 @@ static void settings(void){
     }else snprintf(storage,sizeof storage,"No se pudo consultar la microSD.");
     snprintf(display,sizeof display,"%d × %d · Horizontal 16:9",FW,FH);
     const char *heads[]={"Pantalla","Espacio en microSD","Carpeta de descarga","Seguridad de descarga","Acerca de"};
-    const char *detail[]={display,storage,"sdmc:/switchrom/","Conserva archivos existentes; no instala ni convierte.","NovaShop 0.8 · Consulta de configuración"};
+    const char *detail[]={display,storage,"sdmc:/switchrom/","Conserva archivos existentes; no instala ni convierte.","NovaShop 0.9 · Consulta de configuración"};
     ui_info(5,"Pantalla, almacenamiento y configuración actual",heads,detail,5,-1,"L / R  Sección     B  Inicio");
 }
 static void servers(int index){
@@ -719,14 +867,14 @@ int main(void) {
     if(mkdir(SD_ROOT,0777)!=0&&errno!=EEXIST)ui_note("No se pudo crear la carpeta: %s",strerror(errno));
     if(mkdir(platform_path[1],0777)!=0&&errno!=EEXIST)ui_note("No se pudo crear Switch 1.");
     if(mkdir(platform_path[2],0777)!=0&&errno!=EEXIST)ui_note("No se pudo crear Switch 2.");
-    read_catalog();filter();
+    filter();
     int dirty=1,tab=0,home_sel=0,server_sel=0,back=0;
     while(appletMainLoop()){
         if(dirty){
             switch(tab){
             case 0:ui_home(home_sel,last_status);break;
             case 1:
-                ui_catalog(names,visible,shown,selected,cat,query,*online_status?online_status:"Catálogo incluido · listo para buscar.");break;
+                ui_catalog(names,visible,shown,selected,cat,query,catalog_status);break;
             case 2:servers(server_sel);break;
             case 3:ui_transfer(last_name,*last_status?last_status:"Tu próxima descarga aparecerá aquí.",last_now,last_total,last_rate,0);break;
             case 4:ui_explorer(folder,sd_names,sd_details,isdir,sd_count,sd_selected);break;
@@ -753,11 +901,12 @@ int main(void) {
             if(b&HidNpadButton_A){cat=home_sel;*query=0;filter();tab=1;dirty=1;}
             else if(b&HidNpadButton_X){if(direct()){back=0;tab=3;}dirty=1;}
             else if(b&HidNpadButton_ZL){
-                if(total_entries>0){
-                    char sample[100];
-                    snprintf(sample,sizeof sample,"Prueba_NovaShop_%lld.txt",(long long)time(NULL));
-                    if(start_download(urls[0],sample,platform[0],&expectations[0])){back=0;tab=3;}
-                }
+                char sample[100];
+                DownloadExpected test={.has_size=1,.has_hash=1};
+                (void)parse_size(NOVA_TEST_SIZE,sizeof NOVA_TEST_SIZE-1,&test.size);
+                (void)parse_hash(NOVA_TEST_SHA,test.sha);
+                snprintf(sample,sizeof sample,"Prueba_NovaShop_%lld.txt",(long long)time(NULL));
+                if(start_download(NOVA_TEST_URL,sample,NOVA_TEST_PLATFORM,&test)){back=0;tab=3;}
                 dirty=1;
             }else if(b&HidNpadButton_Y){back=0;tab=3;dirty=1;}
         }else if(tab==1){
@@ -772,7 +921,7 @@ int main(void) {
                 if(keyboard(q,sizeof q,"Buscar en tus catálogos por nombre")){
                     strcpy(query,q);
                     cat=CAT_ALL;
-                    if(*query)sync_catalogs();
+                    if(*query&&!sources_checked)sync_catalogs();
                     filter();
                 }
                 dirty=1;
@@ -795,6 +944,11 @@ int main(void) {
                 }
                 dirty=1;
             }
+        }else if(tab==3){
+            if((b&HidNpadButton_Y)&&ui_retry_download&&*retry_url){
+                start_download(retry_url,retry_name,retry_platform,retry_verified?&retry_expected:NULL);
+                dirty=1;
+            }
         }else if(tab==4){
             if(sd_count&&(b&HidNpadButton_Up)){sd_selected=(sd_selected+sd_count-1)%sd_count;dirty=1;}
             if(sd_count&&(b&HidNpadButton_Down)){sd_selected=(sd_selected+1)%sd_count;dirty=1;}
@@ -814,6 +968,7 @@ int main(void) {
         }
         svcSleepThread(16000000);
     }
+    for(int i=0;i<index_count;i++)free(indexes[i].body);
     curl_global_cleanup();
     socketExit();
     framebufferClose(&ui_fb);
