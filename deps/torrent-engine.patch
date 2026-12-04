@@ -48,7 +48,7 @@ index 785a25f..a59aeda 100644
  }
 
 diff --git a/engine/torrent.c b/engine/torrent.c
-index 98bff1a..016cbdd 100644
+index 98bff1a..025ef2f 100644
 --- a/engine/torrent.c
 +++ b/engine/torrent.c
 @@ -79,7 +79,7 @@ static int parse_info_fields(torrent_meta *t, be_node *info, char *err, size_t e
@@ -135,8 +135,8 @@ index 98bff1a..016cbdd 100644
 -    // would drop working trackers to protect nothing.
 -    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
 -    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
++    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
++    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
 +    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
 +#ifdef NOVASHOP_CONSOLE
 +    curl_easy_setopt(curl, CURLOPT_CAINFO, "romfs:/cacert.pem");

@@ -31,8 +31,7 @@ CPPFLAGS := -DPOSIX -DNOVASHOP_CONSOLE $(PLATFORM_FLAGS) -I$(SDK)/include $(S2_P
 CFLAGS := -std=gnu11 -O2 -Wall -ffunction-sections -fdata-sections $(ARCH)
 CXXFLAGS := -std=gnu++17 $(filter-out -std=gnu11,$(CFLAGS))
 LDFLAGS := -specs=$(SDK)/switch.specs $(ARCH) -Wl,--gc-sections -L$(SDK)/lib $(S2_LIB) -L$(PORT)/lib
-LIBS := $(shell PKG_CONFIG_LIBDIR=$(PORT)/lib/pkgconfig pkg-config --static --libs libcurl json-c expat) \
-        -lmbedtls -lmbedx509 -lmbedcrypto -lz -lnx
+LIBS := -lcurl -ljson-c -lexpat -lmbedtls -lmbedx509 -lmbedcrypto -lz -lnx
 
 .PHONY: all clean
 all: $(TARGET).nro
