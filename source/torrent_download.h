@@ -19,6 +19,7 @@ typedef struct {
     atomic_int_fast64_t bytes_written;
 } TorrentDownload;
 
+int torrent_create_workspace(TorrentDownload *job, const char *parent);
 int torrent_prepare(TorrentDownload *job);
 int torrent_transfer(TorrentDownload *job, const char *directory);
 void torrent_cleanup(TorrentDownload *job);

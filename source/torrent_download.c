@@ -1,5 +1,6 @@
 #include "torrent_download.h"
 #include "torrentfs.h"
+#include "sd_temp.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -73,12 +74,18 @@ static int check_hash(TorrentDownload *job) {
     return 0;
 }
 
+int torrent_create_workspace(TorrentDownload *job, const char *parent) {
+    if (sd_temp_directory(job->work, sizeof job->work, parent, ".novashop-torrent"))
+        return 1;
+    snprintf(job->error, sizeof job->error, "No se pudo crear el temporal en la microSD: %s",
+             strerror(errno));
+    return 0;
+}
+
 int torrent_prepare(TorrentDownload *job) {
     active_job = job;
-    snprintf(job->work, sizeof job->work, "sdmc:/switchrom/.novashop-XXXXXX");
-    if (!mkdtemp(job->work)) {
-        job->work[0] = 0;
-        set_error(job, "No se pudo crear la carpeta temporal");
+    if (!job->work[0]) {
+        set_error(job, "No se preparó el espacio temporal");
         return 0;
     }
     char metadata[560];

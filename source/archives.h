@@ -2,6 +2,7 @@
 #define NOVASHOP_ARCHIVES_H
 #include <archive.h>
 #include <archive_entry.h>
+#include "sd_temp.h"
 
 static int archive_name(const char *n){
     const char *e=extension(n);
@@ -92,7 +93,6 @@ static int archive_process(const char *parent,const char *name,const char *secre
     if(!safe_name(name)||!archive_name(name))return AR_BAD;
     snprintf(path,sizeof path,"%s/%s",parent,name);
     snprintf(dest,sizeof dest,"%s/%s_extraido",parent,name);
-    snprintf(staging,sizeof staging,"%s/.novashop-extract-XXXXXX",parent);
     uint64_t ceiling=128ULL*1024*1024*1024,bytes=0;
     struct statvfs st;
     if(extract&&statvfs(parent,&st)==0){
@@ -108,7 +108,7 @@ static int archive_process(const char *parent,const char *name,const char *secre
     time_t last_draw=0;
     ar_count=0;
     if(extract){
-        if(!mkdtemp(staging)){snprintf(why,sizeof why,"No se pudo crear el temporal: %s",strerror(errno));goto done;}
+        if(!sd_temp_directory(staging,sizeof staging,parent,".novashop-extract")){snprintf(why,sizeof why,"No se pudo crear el temporal: %s",strerror(errno));goto done;}
         staged=1;
         ui_transfer(name,"Extrayendo · X o B para cancelar",0,0,0,1);
     }

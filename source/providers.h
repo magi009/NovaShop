@@ -194,7 +194,8 @@ static int open_provider_result(const OnlineResult *result){
     ui_retry_download=0;
     snprintf(last_name,sizeof last_name,"%.239s",result->title);
     snprintf(ui_destination,sizeof ui_destination,"%s/",platform_path[0]);
-    if(!run_torrent_job(job,NULL,0))ui_note("No se pudo abrir el torrent · %s",job->error);
+    if(!torrent_create_workspace(job,platform_path[0]))ui_note("%s",job->error);
+    else if(!run_torrent_job(job,NULL,0))ui_note("No se pudo abrir el torrent · %s",job->error);
     else{
         job->selected=select_torrent_file(&job->meta);
         int target=job->selected==-1?0:choose_platform();
