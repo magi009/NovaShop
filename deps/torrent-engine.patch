@@ -1,0 +1,299 @@
+diff --git a/engine/bencode.c b/engine/bencode.c
+index 785a25f..a59aeda 100644
+--- a/engine/bencode.c
++++ b/engine/bencode.c
+@@ -7,6 +7,7 @@ typedef struct {
+     const char *buf;
+     size_t len;
+     size_t pos;
++    unsigned depth;
+ } be_parser;
+
+ static be_node *parse_value(be_parser *p);
+@@ -46,7 +47,9 @@ static be_node *parse_int(be_parser *p) {
+     if (peek(p) < '0' || peek(p) > '9') return NULL;
+     int64_t v = 0;
+     while (peek(p) >= '0' && peek(p) <= '9') {
+-        v = v * 10 + (p->buf[p->pos] - '0');
++        int digit = p->buf[p->pos] - '0';
++        if (v > (INT64_MAX - digit) / 10) return NULL;
++        v = v * 10 + digit;
+         p->pos++;
+     }
+     if (peek(p) != 'e') return NULL;
+@@ -96,6 +99,8 @@ static be_node *parse_dict(be_parser *p) {
+ }
+
+ static be_node *parse_value(be_parser *p) {
++    if (p->depth >= 64) return NULL;
++    p->depth++;
+     size_t start = p->pos;
+     be_node *n;
+     switch (peek(p)) {
+@@ -112,6 +117,7 @@ static be_node *parse_value(be_parser *p) {
+             break;
+         }
+     }
++    p->depth--;
+     if (n) {
+         n->raw = p->buf + start;
+         n->rawlen = p->pos - start;
+@@ -120,7 +126,7 @@ static be_node *parse_value(be_parser *p) {
+ }
+
+ be_node *be_parse(const char *buf, size_t len) {
+-    be_parser p = { buf, len, 0 };
++    be_parser p = { .buf = buf, .len = len };
+     return parse_value(&p);
+ }
+
+diff --git a/engine/torrent.c b/engine/torrent.c
+index 98bff1a..016cbdd 100644
+--- a/engine/torrent.c
++++ b/engine/torrent.c
+@@ -79,7 +79,7 @@ static int parse_info_fields(torrent_meta *t, be_node *info, char *err, size_t e
+     }
+
+     be_node *plen = be_dict_get(info, "piece length");
+-    if (!plen || plen->type != BE_INT || plen->i <= 0) {
++    if (!plen || plen->type != BE_INT || plen->i <= 0 || plen->i > (16LL << 20)) {
+         set_err(err, errlen, "missing 'piece length'");
+         return -1;
+     }
+@@ -94,7 +94,7 @@ static int parse_info_fields(torrent_meta *t, be_node *info, char *err, size_t e
+     t->piece_hashes = (const uint8_t *)pieces->str.ptr;
+
+     be_node *length = be_dict_get(info, "length");
+-    if (length && length->type == BE_INT) {
++    if (length && length->type == BE_INT && length->i >= 0) {
+         // Single-file torrent: synthesize one file entry so callers can treat
+         // single- and multi-file torrents uniformly.
+         t->total_len = length->i;
+@@ -104,14 +104,18 @@ static int parse_info_fields(torrent_meta *t, be_node *info, char *err, size_t e
+         snprintf(t->files[0].path, sizeof(t->files[0].path), "%s", t->name);
+     } else {
+         be_node *files = be_dict_get(info, "files");
+-        if (!files || files->type != BE_LIST) {
++        if (!files || files->type != BE_LIST || files->list.count > MAX_FILES) {
+             set_err(err, errlen, "ni 'length' ni 'files'");
+             return -1;
+         }
+         int64_t off = 0;
+         for (size_t i = 0; i < files->list.count && t->file_count < MAX_FILES; i++) {
+             be_node *flen = be_dict_get(files->list.items[i], "length");
+-            if (!flen || flen->type != BE_INT) continue;
++            if (!flen || flen->type != BE_INT || flen->i < 0 ||
++                flen->i > INT64_MAX - off) {
++                set_err(err, errlen, "invalid file length");
++                return -1;
++            }
+
+             torrent_file *tf = &t->files[t->file_count++];
+             tf->length = flen->i;
+@@ -126,17 +130,31 @@ static int parse_info_fields(torrent_meta *t, be_node *info, char *err, size_t e
+             if (plist && plist->type == BE_LIST) {
+                 for (size_t j = 0; j < plist->list.count; j++) {
+                     be_node *comp = plist->list.items[j];
+-                    if (comp->type != BE_STR) continue;
++                    if (comp->type != BE_STR || !comp->str.len ||
++                        comp->str.len > 255 ||
++                        memchr(comp->str.ptr, '\0', comp->str.len) ||
++                        memchr(comp->str.ptr, '/', comp->str.len)) {
++                        set_err(err, errlen, "invalid path component");
++                        return -1;
++                    }
+                     int n = snprintf(tf->path + used, sizeof(tf->path) - used,
+                                      "%s%.*s", j ? "/" : "",
+                                      (int)comp->str.len, comp->str.ptr);
+                     if (n < 0) break;
+                     used += (size_t)n;
+-                    if (used >= sizeof(tf->path)) break;
++                    if (used >= sizeof(tf->path)) {
++                        set_err(err, errlen, "path too long");
++                        return -1;
++                    }
+                 }
+             }
+         }
+     }
++    if (!t->file_count || t->total_len <= 0 ||
++        t->piece_count != 1 + (t->total_len - 1) / t->piece_len) {
++        set_err(err, errlen, "inconsistent piece map");
++        return -1;
++    }
+     return 0;
+ }
+
+@@ -619,13 +637,14 @@ static int announce_http(const char *tracker, const char *hash_enc,
+     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_cancel_cb);
+     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancel);
+     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+-    // Deliberately unverified, unlike app/http.cpp (which checks against the CA
+-    // bundle in romfs). An announce carries nothing private -- an info_hash and
+-    // a peer id, both already public to the swarm -- while https trackers are
+-    // full of expired and self-signed certificates. Turning the check on here
+-    // would drop working trackers to protect nothing.
+-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
++    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
++    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
++    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
++#ifdef NOVASHOP_CONSOLE
++    curl_easy_setopt(curl, CURLOPT_CAINFO, "romfs:/cacert.pem");
++#endif
++    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
++    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+     curl_easy_setopt(curl, CURLOPT_USERAGENT, "SwitchTorrent/0.1");
+     CURLcode rc = curl_easy_perform(curl);
+     curl_easy_cleanup(curl);
+diff --git a/engine/torrentfs.c b/engine/torrentfs.c
+index 950f70e..4f50e4a 100644
+--- a/engine/torrentfs.c
++++ b/engine/torrentfs.c
+@@ -1367,6 +1367,24 @@ torrentfs *torrentfs_open(const char *source, const char *cache_path,
+
+ torrentfs *torrentfs_open_file(const char *source, const char *cache_path,
+                                int file_index, char *err, size_t errlen) {
++    torrent_meta *meta = calloc(1, sizeof(*meta));
++    if (!meta) { snprintf(err, errlen, "out of memory"); return NULL; }
++    peer_addr peers[80];
++    int count = 0;
++    int rc = strncmp(source, "magnet:", 7) == 0
++                 ? torrent_load_magnet_peers(meta, source, peers, 80, &count, err, errlen)
++                 : torrent_load(meta, source, err, errlen);
++    torrentfs *result = rc == 0
++        ? torrentfs_open_meta(meta, peers, count, cache_path, file_index, err, errlen)
++        : NULL;
++    if (rc == 0) torrent_unload(meta);
++    free(meta);
++    return result;
++}
++
++torrentfs *torrentfs_open_meta(torrent_meta *meta, const peer_addr *seed_peers,
++                              int seed_count, const char *cache_path,
++                              int file_index, char *err, size_t errlen) {
+     torrentfs *t = calloc(1, sizeof(*t));
+     if (!t) { snprintf(err, errlen, "out of memory"); return NULL; }
+
+@@ -1375,30 +1393,24 @@ torrentfs *torrentfs_open_file(const char *source, const char *cache_path,
+     t->freq     = armGetSystemTickFreq();
+     t->ram_mode = g_ram_stream != 0;   // latched for this torrent's lifetime
+
+-    peer_addr seed_peers[80];
+-    int seed_count = 0;
+-
+-    int rc = strncmp(source, "magnet:", 7) == 0
+-                 ? torrent_load_magnet_peers(&t->meta, source, seed_peers,
+-                                             (int)(sizeof(seed_peers) /
+-                                                   sizeof(seed_peers[0])),
+-                                             &seed_count, err, errlen)
+-                 : torrent_load(&t->meta, source, err, errlen);
+-    if (rc != 0) {
+-        free(t);
+-        return NULL;
+-    }
+-
+-    int fi = file_index;
+-    if (fi < 0 || fi >= t->meta.file_count) fi = torrent_largest_file(&t->meta);
+-    if (fi < 0) {
+-        snprintf(err, errlen, "torrent has no files");
+-        torrent_unload(&t->meta);
+-        free(t);
+-        return NULL;
++    // NovaShop inspects metadata before starting the download. A folder is
++    // transferred as one contiguous stream so its files share one peer session.
++    t->meta = *meta;
++    memset(meta, 0, sizeof(*meta));
++    if (file_index == -2) {
++        t->stream_offset = 0;
++        t->stream_size = t->meta.total_len;
++    } else {
++        int fi = file_index < 0 ? torrent_largest_file(&t->meta) : file_index;
++        if (fi < 0 || fi >= t->meta.file_count) {
++            snprintf(err, errlen, "torrent has no selected file");
++            torrent_unload(&t->meta);
++            free(t);
++            return NULL;
++        }
++        t->stream_offset = t->meta.files[fi].offset;
++        t->stream_size = t->meta.files[fi].length;
+     }
+-    t->stream_offset    = t->meta.files[fi].offset;
+-    t->stream_size      = t->meta.files[fi].length;
+     t->file_first_piece = t->stream_offset / t->meta.piece_len;
+     t->file_last_piece  =
+         (t->stream_offset + t->stream_size - 1) / t->meta.piece_len;
+@@ -1565,6 +1577,11 @@ static bool have_piece(torrentfs *t, int64_t idx) {
+ }
+
+ int64_t torrentfs_read(torrentfs *tfs, int64_t offset, char *buf, int64_t nbytes) {
++    return torrentfs_read_timeout(tfs, offset, buf, nbytes, 0);
++}
++
++int64_t torrentfs_read_timeout(torrentfs *tfs, int64_t offset, char *buf,
++                               int64_t nbytes, unsigned milliseconds) {
+     hb_beat(tfs, HB_READER);
+     if (offset >= tfs->stream_size) return 0;
+     if (offset + nbytes > tfs->stream_size) nbytes = tfs->stream_size - offset;
+@@ -1577,8 +1594,11 @@ int64_t torrentfs_read(torrentfs *tfs, int64_t offset, char *buf, int64_t nbytes
+     int64_t plen      = tfs->meta.piece_len;
+     int64_t first     = abs / plen;
+
+-    while (!tfs->stop && !have_piece(tfs, first))
+-        svcSleepThread(20000000ULL);  // 20 ms
++    uint64_t deadline = armGetSystemTick() + tfs->freq * milliseconds / 1000;
++    while (!tfs->stop && !have_piece(tfs, first)) {
++        if (milliseconds && armGetSystemTick() >= deadline) return -2;
++        svcSleepThread(20000000ULL);
++    }
+     if (tfs->stop) return -1;
+
+     int64_t last_byte  = abs + nbytes - 1;
+diff --git a/engine/torrentfs.h b/engine/torrentfs.h
+index 462e50e..4e0ec80 100644
+--- a/engine/torrentfs.h
++++ b/engine/torrentfs.h
+@@ -3,6 +3,7 @@
+
+ #include <stddef.h>
+ #include <stdint.h>
++#include "torrent.h"
+
+ // Streaming torrent backend: downloads pieces on demand, prioritizing the ones
+ // just ahead of the current read position, and exposes a blocking byte-range
+@@ -22,6 +23,12 @@ torrentfs *torrentfs_open(const char *source, const char *cache_path,
+ torrentfs *torrentfs_open_file(const char *source, const char *cache_path,
+                                int file_index, char *err, size_t errlen);
+
++// Transfers ownership of the metadata after allocation succeeds. Use -2 for
++// the whole torrent or a nonnegative index to read one file.
++torrentfs *torrentfs_open_meta(torrent_meta *meta, const peer_addr *seed_peers,
++                              int seed_count, const char *cache_path,
++                              int file_index, char *err, size_t errlen);
++
+ void torrentfs_close(torrentfs *tfs);
+
+ // Total size of the streamed file, in bytes.
+@@ -33,6 +40,10 @@ int64_t torrentfs_size(const torrentfs *tfs);
+ // Returns bytes read, 0 at EOF, or -1 if cancelled/error.
+ int64_t torrentfs_read(torrentfs *tfs, int64_t offset, char *buf, int64_t nbytes);
+
++// As above, returning -2 if the piece did not arrive before the deadline.
++int64_t torrentfs_read_timeout(torrentfs *tfs, int64_t offset, char *buf,
++                               int64_t nbytes, unsigned milliseconds);
++
+ // Move the download priority window without reading (used by seek).
+ void torrentfs_set_playhead(torrentfs *tfs, int64_t offset);
+
+diff --git a/engine/udp_tracker.c b/engine/udp_tracker.c
+index bc670d3..d137bbc 100644
+--- a/engine/udp_tracker.c
++++ b/engine/udp_tracker.c
+@@ -10,6 +10,7 @@
+ #include <netinet/in.h>
+ #include <sys/socket.h>
+ #include <sys/time.h>
++#include <time.h>
+
+ // BEP 15 magic protocol id used to initiate a connection.
+ #define UDP_PROTOCOL_ID 0x41727101980ULL

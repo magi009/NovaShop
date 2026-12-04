@@ -15,7 +15,7 @@ jobs:
       - name: Install dependencies
         run: |
           dkp-pacman -Syu --noconfirm
-          dkp-pacman -S --needed --noconfirm switch-dev switch-curl
+          dkp-pacman -S --needed --noconfirm switch-dev switch-curl switch-libjson-c switch-libexpat switch-mbedtls
       - name: Install ounce-devkit
         if: matrix.platform == 'S2'
         run: |
