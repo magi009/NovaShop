@@ -8,6 +8,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 
 repo = Path(__file__).resolve().parents[1]
 source = (repo / "source/main.c").read_text()
@@ -64,6 +65,8 @@ int main(int argc,char **argv){
 payload=bytes(range(256))*1024
 digest=hashlib.sha256(payload).hexdigest()
 hits={}
+kill_ready=threading.Event()
+kill_release=threading.Event()
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def do_GET(self):
@@ -77,6 +80,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/unknown","/ignore"):
             etag='"v1"'
         expected_length=len(payload)
+        if rang and path=="/temporary-503" and len(calls)==2:
+            self.send_error(503)
+            return
         if rang and path!="/ignore":
             offset=int(rang.removeprefix("bytes=").removesuffix("-"))
             start=offset+int(path=="/wrong-range")
@@ -102,6 +108,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body[:131072] if first else body)
         except (BrokenPipeError, ConnectionResetError):
             pass
+        if first and path=="/force-close":
+            kill_ready.set()
+            kill_release.wait(10)
         if first:
             try: self.connection.shutdown(socket.SHUT_WR)
             except OSError: pass
@@ -136,6 +145,32 @@ with tempfile.TemporaryDirectory() as work:
             assert hits["/"+path][2]==(None,None),hits
         if path=="none":
             assert hits["/"+path]==[(None,None),(None,None)],hits
+    assert run("temporary-503").returncode==3
+    part,=dest.glob("*.part")
+    original_bytes=part.read_bytes()
+    failure=run("temporary-503")
+    assert failure.returncode==3 and part.read_bytes()==original_bytes,failure
+    assert run("temporary-503").returncode==0
+    assert (dest/"temporary-503.nsp").read_bytes()==payload
+    forced=subprocess.Popen(["./host",f"http://127.0.0.1:{server.server_port}/force-close",
+                             "force-close.nsp","-","-"],cwd=d)
+    try:
+        assert kill_ready.wait(5)
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            stored=list(dest.glob("*.part"))
+            if stored and stored[0].stat().st_size>=65536:
+                break
+            time.sleep(.02)
+        else: raise AssertionError("partial not persisted before cancellation")
+        assert list(dest.glob("*.meta"))
+    finally:
+        forced.kill()
+        forced.wait(5)
+        kill_release.set()
+    assert run("force-close").returncode==0
+    assert hits["/force-close"][1][0].startswith("bytes=")
+    assert (dest/"force-close.nsp").read_bytes()==payload
     out=run("sparse",arg="sparse")
     assert out.returncode==0 and hits["/sparse"]==[("bytes=4294967312-",'"v1"')],out
     assert (dest/"sparse.nsp").stat().st_size==4294967344
@@ -143,4 +178,4 @@ with tempfile.TemporaryDirectory() as work:
         fp.seek(4294967312)
         assert fp.read()==b'Z'*32
     server.shutdown()
-    print("Resume: ETag, SHA-256, B pause, restart on 200/bad range/changed ETag, no validator, hash rejection, and offsets above 4 GiB passed.")
+    print("Resume: ETag, SHA-256, B pause, restart on 200/bad range/changed ETag, no validator, hash rejection, forced process exit, HTTP 503 retention, and offsets above 4 GiB passed.")

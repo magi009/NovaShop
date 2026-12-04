@@ -196,6 +196,7 @@ static void ui_home(int sel,const char *status){
 static unsigned le16(const uint8_t *b){return b[0]|((unsigned)b[1]<<8);}
 static uint32_t le32(const uint8_t *b){return b[0]|((uint32_t)b[1]<<8)|((uint32_t)b[2]<<16)|((uint32_t)b[3]<<24);}
 static int cover(const char *name,int x,int y,int w,int h){
+    if(strpbrk(name,"/\\:"))return 0;
     // Optional BMPs use the complete filename, e.g. covers/backup.zip.bmp.
     if(strchr(name,'/')||strchr(name,'\\')||strchr(name,':')||name[0]=='.')return 0;
     char path[300];int n=snprintf(path,sizeof path,"sdmc:/switch/NovaShop/covers/%s.bmp",name);
@@ -240,14 +241,15 @@ static int cover(const char *name,int x,int y,int w,int h){
     }
     fclose(f);return 1;
 }
-static void ui_catalog(char names[][240],const int *items,int count,int sel,int cat,const char *query,const char *status){
+static void ui_catalog(char names[][240],const int *items,int count,int sel,int cat,const char *query,const char *status,const char *const *sources){
     char sub[260];snprintf(sub,sizeof sub,"%s  ·  %d archivos%s%s",cats[cat],count,*query?"  ·  Buscar: ":"",query);
     if(!ui_begin(1,"Catálogo",sub))return;
     int start=sel/8*8;
     for(int i=start;i<count&&i<start+8;i++){
         const char *name=names[items[i]];
         int j=i-start,x=266+j%4*247,y=136+j/4*249;
-        int k=kind(name);
+        const char *source=sources[items[i]];
+        int k=source?CAT_SWITCH:kind(name);
         uint32_t cc=category_color[k];
         frame(x,y,235,230,i==sel?0x29213e:panel,i==sel?accent:line);
         if(!cover(name,x+7,y+7,221,145)){
@@ -255,18 +257,18 @@ static void ui_catalog(char names[][240],const int *items,int count,int sel,int 
             box(x+22,y+25,34,43,0xf3e9ff);
             box(x+27,y+30,24,33,cc);
             box(x+31,y+51,16,2,fg);
-            text(x+22,y+106,20,175,extension(name),fg);
+            text(x+22,y+106,20,175,source?"BitTorrent":extension(name),fg);
         }
         text(x+12,y+162,18,211,name,fg);
-        text(x+12,y+199,14,212,cats[k],muted);
+        text(x+12,y+199,14,212,source?source:cats[k],muted);
     }
     if(!count){
         frame(266,136,979,169,panel,line);
         text(288,157,24,912,"No hay archivos para mostrar",fg);
-        text(288,208,17,916,*query?"Sin coincidencias en los catálogos disponibles. Prueba Moonlight o Prueba NovaShop.":"Busca un nombre o añade una fuente en Servidores.",muted);
+        text(288,208,17,916,*query?"Sin coincidencias en las fuentes disponibles. Pulsa − para ver el estado web.":"Busca un nombre o añade una fuente en Servidores.",muted);
     }
     if(status&&*status)text(267,640,12,975,status,muted);
-    ui_foot("L / R  Sección     A  Descargar     X  Buscar online     Y  Categoría     ZR  Actualizar     B  Inicio");
+    ui_foot("L / R  Sección     A  Abrir     X  Buscar     Y  Categoría     ZR  Actualizar     −  Fuentes     B  Inicio");
 }
 static void ui_transfer(const char *name,const char *status,curl_off_t now,curl_off_t total,double rate,int active){
     if(!ui_begin(3,"Descargas",active?"Transferencia activa":"Última transferencia de esta sesión"))return;

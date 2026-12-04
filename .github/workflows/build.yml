@@ -20,8 +20,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify bundled libcurl
-        run: dkp-pacman -Q switch-curl
+      - name: Install additional portlibs
+        run: |
+          set -eu
+          if dkp-pacman -Q switch-libjson-c switch-libexpat switch-mbedtls; then exit 0; fi
+          attempt=1
+          until dkp-pacman -Syu --needed --noconfirm switch-libjson-c switch-libexpat switch-mbedtls; do
+            if [ "$attempt" -ge 3 ]; then exit 1; fi
+            attempt=$((attempt + 1))
+            sleep 5
+          done
       - name: Install pinned libounce
         if: matrix.platform == 'S2'
         run: |

@@ -3,7 +3,7 @@
 Gestor de descargas de archivos personales para Switch. No instala ni convierte archivos.
 
 - Switch 2: interfaz horizontal de 1920 × 1080. Switch original: 1280 × 720.
-- Explora el catálogo TSV por categoría o por nombre, y usa enlaces directos HTTP/HTTPS.
+- Busca en catálogos TSV y en Knaben (incluido RuTracker), BT4G y TorrentFunk. También puedes usar enlaces directos HTTP/HTTPS.
 - La vista de descargas muestra una transferencia activa, progreso, velocidad, tiempo estimado y cancelación.
 - El explorador de microSD es de solo lectura y comienza en `sdmc:/switchrom/`.
 - Google Drive, lanzamiento de juegos comerciales, selección múltiple y cola no están disponibles en esta versión.
@@ -20,7 +20,7 @@ Las compilaciones se publican como artefactos de GitHub Actions. La compatibilid
 
 ## Fuentes online y carpetas separadas
 
-En Servidores > Añadir catálogo TSV pega la URL directa de tu índice. También puedes editar `sdmc:/switch/NovaShop/servers.tsv` con una URL por línea (máximo ocho fuentes). Usa solo fuentes propias o autorizadas. Los índices online usan el mismo TSV que el catálogo local: `nombre<TAB>URL<TAB>switch1` o `nombre<TAB>URL<TAB>switch2`. La tercera columna es opcional: si falta, NovaShop pregunta la plataforma antes de bajar. En Catálogo, X busca por nombre y consulta las fuentes guardadas en la primera búsqueda de la sesión. ZR solo actualiza el catálogo. Puedes añadir una cuarta columna opcional con el título visible o alias; la búsqueda ignora diferencias de acentos y mayúsculas. Los tokens pueden coincidir con el título o con la extensión del archivo. No es un buscador de sitios externos ni de juegos comerciales en la web abierta.
+En Servidores > Añadir catálogo TSV pega la URL directa de tu índice. También puedes editar `sdmc:/switch/NovaShop/servers.tsv` con una URL por línea (máximo ocho fuentes). Usa solo fuentes propias o autorizadas. Los índices online usan el mismo TSV que el catálogo local: `nombre<TAB>URL<TAB>switch1` o `nombre<TAB>URL<TAB>switch2`. La tercera columna es opcional: si falta, NovaShop pregunta la plataforma antes de bajar. En Catálogo, X busca por nombre en los índices guardados y en los buscadores externos. En la primera búsqueda de la sesión se actualizan los TSV configurados. ZR refresca los TSV y los resultados web de la búsqueda actual. Puedes añadir una cuarta columna opcional con el título visible o alias; la búsqueda ignora diferencias de acentos y mayúsculas. Los tokens pueden coincidir con el título o con la extensión del archivo.
 
 Los archivos van a `sdmc:/switchrom/Switch 1/` o `sdmc:/switchrom/Switch 2/`. El explorador empieza en switchrom y muestra ambas carpetas.
 
@@ -40,8 +40,17 @@ Fuentes originales: [Moonlight](https://github.com/XITRIX/Moonlight-Switch/relea
 
 Las descargas de URL directa y catálogo admiten cualquier extensión, sin instalar o ejecutar el archivo. Se comprueba el espacio disponible cuando la microSD y el servidor informan el espacio y el tamaño, respectivamente; se controla también durante la escritura. FAT32 no admite un único archivo de 4 GiB o más. Para pasar ese límite se necesita un sistema de archivos compatible, como exFAT en una consola que lo admita. No reformatees la microSD sin respaldarla.
 
-El catálogo acepta dos columnas opcionales posteriores al título: tamaño exacto en **bytes decimales** y SHA-256 de 64 caracteres hexadecimales. Ejemplo de estructura (separa columnas con tabuladores): `nombre<TAB>URL<TAB>switch2<TAB>título<TAB>tamaño_bytes<TAB>sha256`. Si el tamaño o el hash no coincide, no se publica el archivo final. Una descarga interrumpida puede conservar un parcial oculto si hay un SHA-256 esperado o una ETag fuerte. Pulsa **Y** en Descargas para volver a intentarlo, o vuelve a abrir el mismo archivo (misma URL, nombre y carpeta) incluso tras reiniciar NovaShop. Si el servidor ignora el rango o cambia la representación, se vuelve a descargar desde cero. No se publica un archivo incompleto.
+El catálogo acepta dos columnas opcionales posteriores al título: tamaño exacto en **bytes decimales** y SHA-256 de 64 caracteres hexadecimales. Ejemplo de estructura (separa columnas con tabuladores): `nombre<TAB>URL<TAB>switch2<TAB>título<TAB>tamaño_bytes<TAB>sha256`. Si el tamaño o el hash no coincide, no se publica el archivo final. Las descargas HTTP/HTTPS con SHA-256 esperado o ETag fuerte guardan un parcial recuperable desde el comienzo de la transferencia. Si se cierra NovaShop durante la descarga o el servidor responde con un error temporal al reanudar, el avance verificado o identificable queda disponible. Pulsa **Y** en Descargas para volver a intentarlo, o vuelve a abrir el mismo archivo (misma URL, nombre y carpeta) incluso tras reiniciar NovaShop. Si el servidor ignora el rango o cambia la representación, se vuelve a descargar desde cero. No se publica un archivo incompleto.
 
 ## Búsqueda en catálogos grandes
 
-La búsqueda revisa todos los registros válidos del TSV local y hasta ocho catálogos remotos de hasta 1 MiB por fuente. El límite de 256 se aplica a las coincidencias, no a los registros leídos. Si hay más coincidencias, afina el nombre o la categoría. **ZR** actualiza las fuentes remotas; las búsquedas posteriores usan los índices de esta sesión. No es una búsqueda web general.
+La búsqueda revisa todos los registros válidos del TSV local y hasta ocho catálogos remotos de hasta 1 MiB por fuente. El límite de 256 se aplica a las coincidencias, no a los registros leídos. Si una fuente TSV falla al actualizar, se conserva su última copia válida de la sesión. Las entradas duplicadas conservan el tamaño y el SHA-256 que se conozcan; si dos valores contradicen uno al otro, se bloquea esa descarga. Si hay más coincidencias, afina el nombre o la categoría. **ZR** actualiza las fuentes remotas; las búsquedas posteriores usan los índices de esta sesión.
+
+
+## Resultados BitTorrent
+
+Las tarjetas web indican la fuente. Pulsa **−** en Catálogo para identificar errores de conexión o de respuesta. Pulsa **A** en un resultado para ver los archivos reales del torrent. En esa lista, **Y** filtra por `.nup`, **A** descarga el archivo seleccionado y **X** descarga la carpeta completa cuando el torrent contiene varios archivos. NovaShop pide la carpeta de destino antes de transferir, y la consola realiza la descarga directamente.
+
+Los torrents necesitan metadatos BitTorrent v1 y pares disponibles. La recuperación de parciales descrita arriba se aplica a las descargas HTTP/HTTPS. Love-Games1 queda fuera de estas fuentes mientras su búsqueda y entrega de enlaces no puedan verificarse.
+
+El motor de BitTorrent procede de [NX Torrent Player](https://github.com/shodowlo/NX-torrent-player) (Apache 2.0). La compilación obtiene una revisión fija y aplica la adaptación de `deps/torrent-engine.patch`.
